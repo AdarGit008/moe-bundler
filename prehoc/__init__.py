@@ -1,4 +1,4 @@
-"""Phase-0 pre-hoc analysis package for expert-router.
+"""Phase-0 pre-hoc analysis package for moe-bundler.
 
 Workstream A: routing-independent combinatorial bundle design generator + exact analyzer.
 Workstream B: chooser simulator over synthetic routing priors.

@@ -1,4 +1,4 @@
-# expert-router
+# moe-bundler
 
 Generic Linux llama.cpp / Strata-fork MoE router. Pre-packs overlapping, duplicated multi-layer expert bundles in RAM (v1: chosen/loaded, not streamed) to improve **aggregate decode throughput under concurrency**. Exact Qwen4 top-8 routing is preserved — no quality loss.
 

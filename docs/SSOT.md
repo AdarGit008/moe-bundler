@@ -24,10 +24,15 @@ Web: `http://vps-srv.tailbaf744.ts.net:3000/adar/expert-router`.
 ## Locked decisions
 
 **Target platform**
-- Any Linux; general implementation; `vps-srv` is only the testbed.
-- Testbed facts (live via tailscale + SSH, 2026-12-30): Xeon E5-2696 v2, 24 threads, 121 GiB RAM,
-  GTX 1070 8 GiB, `~/models/qwen4-gsq-rco/` (Qwen4-35B-A3B GSQ-RCO IQ3_XXS and Q3_K_XXS),
-  `~/llama.cpp` at `333ab2e`. The old `fleet.yaml` entry for `vps-srv` is stale.
+- Any Linux; general implementation; no machine is special-cased.
+- Leased for this session/workflow (until further notice): `llm2-srv` + `vps-srv`.
+- Testbed facts (live via tailscale + SSH, 2026-12-30):
+  - `vps-srv`: Xeon E5-2696 v2, 24 threads, 121 GiB RAM (slower RAM, double capacity),
+    RTX 2080 Ti 11 GiB, `~/models/qwen4-gsq-rco/` (IQ3_XXS + Q3_K_XXS), `~/llama.cpp` at
+    `333ab2e` (built). Old `fleet.yaml` entry (GTX 1070 8 GiB) is stale.
+  - `llm2-srv`: i7-3930K, 12 threads, 60 GiB RAM (faster RAM, half capacity), RTX 2080 Ti 11 GiB,
+    no llama.cpp yet, `~/models/qwen4-ista/` (IQ3_XXS split) + `~/models/qwen4-35b-a3b/prepared`.
+- Baselines measured separately per machine; the two differ in RAM size/speed and core count.
 - Implementation base: llama.cpp/Strata fork.
 
 **Routing and model math**
@@ -114,9 +119,10 @@ distributions, or real cache/GPU effects; only the implemented test can.
 - Qwen4-35B-A3B, Apache-2.0: ~35B main params, ~3.8B active/token, ~20.5B PLE n-gram embedding, ~2B MTP
   (~56B total); 40 layers = 10 x (3 Gated DeltaNet + 1 Qwen Sparse Attention), MoE on all layers.
 - MoE: 256 routed experts, 8 routed + 1 shared per token, hidden 2048, expert intermediate 512; router
-  softmax over 256 -> top-8 -> renormalize; shared expert added with sigmoid gate; expert tensors
-  `gate_up_proj [256, 2*512, 2048]`, `down_proj [256, 2048, 512]` (derived: ~3.15M params/expert,
-  ~32B params in routed experts across 40 layers).
+  softmax over 256 -> top-8 -> renormalize; shared expert added with sigmoid gate. In GGUF/llama.cpp the
+  experts are three separate per-layer tensors: `ffn_gate_exps.weight`/`ffn_up_exps.weight` [2048,512,256]
+  and `ffn_down_exps.weight` [512,2048,256] (last dim = 256 experts); router `ffn_gate_inp.weight`
+  [2048,256], shared `ffn_{gate,up,down}_shexp.weight`. ~3.15M params/expert.
 - Other: 4 gated residual streams; PLE table at layer 2 (16 lookups/token, 10M n-gram vocab);
   1,048,576 native context; QSA indexer budget 512 blocks/2048 tokens; MTP 1 layer; ViT 27 layers.
 - Runs: Transformers, vLLM, SGLang, TokenSpeed; local llama.cpp GGUF, ollama, Unsloth, MLX, LiteRT-LM.
@@ -129,6 +135,17 @@ distributions, or real cache/GPU effects; only the implemented test can.
   https://unsloth.ai/docs/models/qwen4 ;
   https://github.com/QwenLM/qwen4 ;
   local: `~/pi_agent/projects/pi_it-wt/x79-envelope/machines/llm3-srv/setup.md`.
-- Local code facts: `~/llama.cpp` on `vps-srv` at `333ab2e`: `src/llama-graph.cpp` (`build_moe_ffn`),
-  `ggml/src/ggml-cpu/ggml-cpu.c` (`ggml_compute_forward_mul_mat_id`), `src/llama-moe-cache.h` (existing
-  host/device expert cache for reference).
+- Local code facts (verified recon 2026-12-31):
+  - `vps-srv` `~/llama.cpp` @ `333ab2e` built with `GGML_CUDA=ON` but `CMAKE_CUDA_ARCHITECTURES=61`
+    (sm_61 cubin+PTX; GPU is now 2080 Ti sm_75 -> runs via PTX JIT, untested). `src/llama-graph.cpp`
+    (`build_moe_ffn`), `ggml/src/ggml-cpu/ggml-cpu.c` (`ggml_compute_forward_mul_mat_id`),
+    `src/llama-moe-cache.h`.
+  - `llm2-srv` `~/src/llama.cpp` (shallow @ `4697453`, arch 75, gcc-13) + `~/src/Strata`; `333ab2e` not
+    in its clone (fresh fetch needed).
+  - llama.cpp already exposes RAM-knobs: `-ncmoe/--n-cpu-moe N` (keep first N layers' MoE in CPU RAM) and
+    `--moe-cache-mib`. Our bundle knob is additive/orthogonal, not a rename.
+- GGUF expert facts (parsed from shard 1, both machines): `qwen4exp`, `block_count=41` (40 main + blk.40
+  MTP), `expert_count=256`, `expert_used_count=8`, hidden 2048, expert FF 512. Quant is per-layer MIXED
+  ("IQ3_XXS" is only a size label): IQ3_S 60.6% / IQ2_S 15.1% / IQ3_XXS 8.2% / IQ2_XXS / IQ2_XS / IQ1_M /
+  Q4_K(blk.40) of expert bytes. Expert bytes total 11.70 GiB (11.28 GiB over 40 main layers),
+  avg 1,182,515 B/expert (~1.13 MiB), 178-330 MiB/layer; blk.0 = 991,232 B/expert.

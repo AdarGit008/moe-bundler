@@ -1,0 +1,9 @@
+# generated reports / prose (kept uncommitted per repo rules)
+reports/
+
+# python
+__pycache__/
+*.pyc
+
+# orchestrator working ledger (prose, uncommitted)
+docs/orchestration.md

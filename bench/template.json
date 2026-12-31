@@ -1,0 +1,57 @@
+{
+  "_help": {
+    "_about": "Fill-in config for bench/microbench.py. Copy this file, edit the three placeholder paths (model.path, model.ple, server.binary) for your machine, then run: python3 bench/microbench.py <your-copy>.json. This _help object is ignored by the harness and dropped before the JSON result is written.",
+    "model.path": "REQUIRED. Path to the first GGUF shard of the model (machine-specific placeholder). ~ is expanded. All shards must be in the same directory.",
+    "model.ple": "Optional path to the separate PLE (per-layer / n-gram) shard, passed as `--ple <path>`. Set to null to omit the --ple flag on models that do not ship one.",
+    "model.expert_count": "Number of routed experts per MoE layer in the model design vector (Qwen4-35B-A3B: 256). Recorded in result.json metadata only; not used to drive the server.",
+    "model.top_k": "Routed experts active per token per layer (Qwen4-35B-A3B: top-8). Recorded in result.json metadata only.",
+    "model.blocks": "Number of MoE decoder blocks in the design vector (Qwen4-35B-A3B: 40 main layers; the GGUF additionally carries block 40 = MTP, so block_count=41). Recorded in result.json metadata only.",
+    "server.binary": "REQUIRED. Path to the llama-server binary built for this machine (machine-specific placeholder). ~ is expanded.",
+    "server.flags": "One string of extra llama-server flags, split on whitespace (so no quoted args or paths with spaces). Do NOT put -t or --parallel / -np here: the harness appends --host/--port (from server.host/server.port), then -t N, then --parallel n in the concurrency step, all after this string so its values win over anything repeated here. Keep -c small enough that the prompt fits per slot: llama.cpp splits -c across the --parallel n slots, so with -c 4096 use a prompt well under 1024 tokens for n=4.",
+    "server.host": "Bind/connect address for /health and /v1/completions. Must match the --host you would use in flags.",
+    "server.port": "Bind/connect TCP port for /health and /v1/completions. Must be free before the run.",
+    "bench.threads": "Strictly ascending list of -t values to sweep in step C (single request at a time). Include 1 and the machine's logical core count (see step A output); the sweep verdict is the first -t after which tg gains < 2%.",
+    "bench.concurrent": "MUST be exactly [1, 2, 4]. This is a V1 constant, not a tuning knob: the harness rejects any other value. Step D starts ONE server with --parallel n and fires n simultaneous requests; V1 stops at 4 (levels 2 and 4 are measured against n=1).",
+    "bench.prompt": "Single prompt text sent to /v1/completions by step C (one in-flight request at a time). Its token count drives prefill (pp), so use a realistic fixed-length prompt (a few hundred tokens) and leave room under the per-slot context.",
+    "bench.prompts": "List of distinct prompts used by step D: request i of an n-request batch sends prompts[i]. Must hold at least 4 entries (the max concurrent level) so the n simultaneous requests send different prompts and therefore select different top-k experts (the memory-bound regime) instead of decoding identical tokens. Keep each roughly the same length as bench.prompt.",
+    "bench.n_predict": "Decode tokens requested per completion (n_predict). Aggregate tg in step D is computed as (n * n_predict) / wall_seconds.",
+    "bench.repeats": "How many times each measurement point is repeated. Step C sends this many sequential single requests per -t and reports the median; step D runs this many n-request batches per n-connection level and reports the median. Prompt caching is disabled on every request so each repeat re-prefills.",
+    "bench.load_guard": "If true, before every server start poll the 1-min field of /proc/loadavg until it is < 0.5 (5s poll, 15 min timeout, then error exit). Use true on shared machines so background load does not corrupt timings.",
+    "bench.out_dir": "Output directory (created if missing). result.json is written there, along with logs/sweep-t<N>.log and logs/concurrent-n<N>.log holding each llama-server's stdout/stderr."
+  },
+
+  "model": {
+    "path": "~/models/qwen4-q4ks/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+    "ple": "~/models/qwen4-ista/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+    "expert_count": 256,
+    "top_k": 8,
+    "blocks": 40
+  },
+
+  "server": {
+    "binary": "~/src/llama-333ab2e/build/bin/llama-server",
+    "flags": "-c 4096 -ngl 99 -ncmoe 22 -fa on -lm none --host 127.0.0.1 --port 8080",
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+
+  "bench": {
+    "threads": [1, 2, 4, 6, 8],
+    "concurrent": [1, 2, 4],
+    "prompt": "The router packs overlapping expert bundles into RAM so that a single batch of concurrent requests reuses the same weights. Explain step by step how memory bandwidth, thread count and batch size interact when a sparse mixture-of-experts model decodes one token at a time, and why adding CPU threads eventually stops increasing single-request decode throughput while batching several requests together may still increase aggregate throughput.",
+    "prompts": [
+      "Explain the difference between a process and a thread, covering memory isolation, scheduling, and context-switch cost.",
+      "Describe how a CPU pipeline works and why a branch misprediction stalls execution, using a simple RISC processor as the example.",
+      "Summarize the role of the memory hierarchy from registers through L1, L2, L3 to DRAM, and why cache misses dominate program performance.",
+      "Explain what a transformer attention layer computes and why its memory access pattern is bandwidth-hungry at inference time.",
+      "Write a short explanation of TCP congestion control and how slow start, additive increase and multiplicative decrease interact.",
+      "Describe the halting problem and give one concrete example of an undecidable question in computer science.",
+      "Explain how virtual memory and page tables translate virtual addresses, and what a TLB miss costs on a modern CPU.",
+      "Summarize the trade-offs between a greedy algorithm and dynamic programming for the weighted interval scheduling problem."
+    ],
+    "n_predict": 128,
+    "repeats": 3,
+    "load_guard": true,
+    "out_dir": "reports/microbench"
+  }
+}

@@ -1173,7 +1173,9 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true",
                         help="run only detect_arch + probe_bw (no model, no server)")
     parser.add_argument("--verbose", action="store_true",
-                        help="print server command lines, per-request timings and log tails")
+                        help="print llama-server command lines and step progress; "
+                             "per-request timings are in the final report and "
+                             "log tails are shown on server failure")
     args = parser.parse_args(argv)
 
     try:

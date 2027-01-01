@@ -27,7 +27,7 @@ Q4_K_S is the V1 evaluation quant (the locked V1 baselines use it); IQ quants ar
 python3 bench/microbench.py <filled-template.json> [--check] [--verbose]
 ```
 
-`--check` runs steps A+B only (no model file or server binary needed). `--verbose` prints server command lines, per-request timings and log tails.
+`--check` runs steps A+B only (no model file or server binary needed). `--verbose` prints llama-server command lines and step progress; per-request timings are in the final report and log tails are shown on server failure.
 
 Steps:
 

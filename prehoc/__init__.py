@@ -3,7 +3,7 @@
 Workstream A: routing-independent combinatorial bundle design generator + exact analyzer.
 Workstream B: chooser simulator over synthetic routing priors.
 
-Pure Python 3 stdlib only. Everything here is an estimate/model, not a measurement claim.
+Pure Python 3 stdlib only. Model inputs here are not throughput measurements.
 """
 
 __all__ = ["constants", "designs", "sim"]

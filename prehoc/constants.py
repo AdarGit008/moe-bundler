@@ -1,7 +1,7 @@
 """Locked reference numbers for the Phase-0 pre-hoc analysis.
 
-Source: docs/SSOT.md ("Qwen4 reference facts", fixed inputs in task brief)
-plus the locked V1 quant Q4_K_S GGUF tensor metadata for expert bytes.
+Source: locked V1 quant Q4_K_S GGUF tensor metadata for expert bytes,
+plus the Qwen4 reference facts (fixed inputs in task brief).
 Model inputs here are not throughput measurements.
 """
 

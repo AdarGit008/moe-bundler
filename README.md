@@ -4,12 +4,12 @@ Generic Linux llama.cpp / Strata-fork MoE router. Pre-packs overlapping, duplica
 
 ## V1 supported CPUs
 
-Only these two architectures are supported in V1:
+Only these two CPU architectures are supported in V1:
 
-| machine | CPU | ISA |
+| Machine | CPU | ISA |
 |---|---|---|
-| `llm2-srv` | Intel Core i7-3930K (Sandy Bridge-E) | AVX only (no F16C / FMA / AVX2) |
-| `vps-srv` | Intel Xeon E5-2696 v2 (Ivy Bridge-EP) | AVX + F16C (no FMA / AVX2) |
+| Machine A | Intel Core i7-3930K (Sandy Bridge-E) | AVX only (no F16C / FMA / AVX2) |
+| Machine B | Intel Xeon E5-2696 v2 (Ivy Bridge-EP) | AVX + F16C (no FMA / AVX2) |
 
 ## Supported quants (standard only)
 
@@ -17,12 +17,23 @@ The harness is quant-agnostic (it loads whatever GGUF path you give it), but the
 
 `F16 · Q8_0 · Q6_K · Q5_K_M · Q5_K_S · Q4_K_M · Q4_K_S · Q3_K_M · Q3_K_S · Q2_K`
 
+Q4_K_S is the V1 evaluation quant (the locked V1 baselines use it); IQ quants are deferred to V2.
+
 ## Microbench
 
-`bench/microbench.py` — dependency-free (Python 3 stdlib). Fill `bench/template.json`, then:
+`bench/microbench.py` — dependency-free (Python 3 stdlib). Copy `bench/template.json`, fill in the machine-specific paths (`model.path`, `model.ple`, `server.binary`), then run:
 
 ```bash
-python3 bench/microbench.py bench/template.json
+python3 bench/microbench.py <filled-template.json> [--check] [--verbose]
 ```
 
-It (1) detects CPU arch, (2) probes raw DRAM read bandwidth, (3) sweeps `-t` to find where **one request becomes memory-bound**, and (4) measures **n = 1/2/4 concurrent requests** (via `--parallel n` + n simultaneous completions) and reports aggregate `pp` (prefill tok/s) and `tg` (decode tok/s).
+`--check` runs steps A+B only (no model file or server binary needed). `--verbose` prints server command lines, per-request timings and log tails.
+
+Steps:
+
+- **A** `detect_arch` — CPU model, logical cores, ISA flags.
+- **B** DRAM bandwidth probe — raw read bandwidth in GB/s (C probe, Python fallback).
+- **C** `-t` sweep — one in-flight request at a time, median of `repeats`; the verdict is the first `-t` after which decode tg gains < 2% (memory-bound).
+- **D** concurrency — n = 1/2/4; each level starts ONE `llama-server` with `--parallel n` and fires n simultaneous requests with distinct prompts (`bench.prompts`). Aggregate pp = sum of per-request prompt tok/s, aggregate tg = sum of per-request predicted tok/s; batch wall is reported separately as context only.
+
+`result.json` is written to `bench.out_dir` (along with per-server logs).

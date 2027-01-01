@@ -13,8 +13,8 @@ The harness answers two questions about a llama.cpp MoE server on this machine:
      become memory-bound?  (step C, read against the raw DRAM read bandwidth
      measured in step B)
   2. If requests are instead served concurrently through `--parallel n` server
-     slots (continuous batching), how do aggregate pp/tg scale for n = 1/2/4/8?
-     (step D — the *non-scaling* at n=2, n=4 and n=8 is the finding this harness
+     slots (continuous batching), how do aggregate pp/tg scale for n = 1/2/4?
+     (step D — the *non-scaling* at n=2 and n=4 is the finding this harness
      exists to document)
 
 Steps, always run in this order:
@@ -22,7 +22,7 @@ Steps, always run in this order:
     A detect_arch()         CPU model, logical cores, avx/avx2/f16c/fma flags
     B probe_bw()            raw DRAM read bandwidth in GB/s (C probe, Python fallback)
     C sweep_threads()       -t sweep, one in-flight request per point -> pp, tg + verdict
-    D measure_concurrent()  n = 1/2/4/8 simultaneous requests, one server with --parallel n
+    D measure_concurrent()  n = 1/2/4 simultaneous requests, one server with --parallel n
     E print_report()        final plain-text report + <out_dir>/result.json
 
 Hard constraints encoded below:
@@ -871,7 +871,7 @@ def render_sweep(sweep):
 # ------------------------------------------------------------------------------
 
 def measure_concurrent(cfg, out_dir, thread_count, verbose=False):
-    """Measure aggregate pp/tg for n = 1/2/4/8 simultaneous requests.
+    """Measure aggregate pp/tg for n = 1/2/4 simultaneous requests.
 
     For each n in CONCURRENT_LEVELS the harness starts ONE llama-server with
     `--parallel n` added (continuous batching over n server slots), waits for
@@ -1046,7 +1046,7 @@ def render_concurrent_verdict(scaling):
 
 
 def render_concurrent(concurrent):
-    """Render the step-D section: aggregate pp/tg at n = 1/2/4/8 plus per-request detail."""
+    """Render the step-D section: aggregate pp/tg at n = 1/2/4 plus per-request detail."""
     lines = [f"[D] measure_concurrent  (-t {concurrent['threads']}, one server per n with "
              f"--parallel n, n simultaneous requests)"]
     lines.append("  agg pp = prefill tok/s, Σ per-request; agg tg = decode tok/s, Σ per-request; "
@@ -1168,7 +1168,7 @@ def main(argv=None):
     """Parse args, run the harness, print the final report; exit non-zero on failure."""
     parser = argparse.ArgumentParser(
         description="Dependency-free llama.cpp MoE microbenchmark harness "
-                    "(arch, DRAM bandwidth, -t sweep, n=1/2/4/8 concurrency).")
+                    "(arch, DRAM bandwidth, -t sweep, n=1/2/4 concurrency).")
     parser.add_argument("template", help="path to a filled copy of bench/template.json")
     parser.add_argument("--check", action="store_true",
                         help="run only detect_arch + probe_bw (no model, no server)")

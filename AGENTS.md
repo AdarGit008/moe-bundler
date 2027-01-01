@@ -38,15 +38,15 @@ concurrency**, preserving exact Qwen4 top-8 routing (no quality loss).
 
 ## 3. Operations & logistics
 
-- Repo: GitHub `AdarGit008/moe-bundler` (canonical, public); Forgejo `adar/moe-bundler` is a read-only pull mirror.
-- Local checkout: `~/pi_agent/projects/moe-bundler`; branches `main` (stable) + `phase-0` (active dev).
-- Testbeds (leased until further notice):
-  - `llm2-srv` — i7-3930K, AVX only (no F16C/FMA/AVX2), 6C/12T, 60 GiB, RTX 2080 Ti 11 GiB.
-  - `vps-srv` — Xeon E5-2696 v2, AVX+F16C, 12C/24T, 121 GiB, RTX 2080 Ti 11 GiB.
+- Repo: GitHub `AdarGit008/moe-bundler` (canonical, public).
+- Branches: `main` (stable) + `phase-0` (active dev); one PR per concern.
+- Testbed hardware (identifiers intentionally omitted — these are only hardware samples):
+  - Rig A — i7-3930K, AVX only (no F16C/FMA/AVX2), 6C/12T, 60 GiB, RTX 2080 Ti 11 GiB.
+  - Rig B — Xeon E5-2696 v2, AVX+F16C, 12C/24T, 121 GiB, RTX 2080 Ti 11 GiB.
 - llama.cpp pinned at commit `333ab2e`, built for sm_75; `-lm none` is the no-mmap flag (`--no-mmap` does not exist).
 - Model: Qwen4-35B-A3B Q4_K_S (2 GGUF shards) + ngram Q8_0 via `--ple`.
 - Server flags: `-c 4096 -ngl 99 -ncmoe 22 -fa on -lm none`; prompt "The quick brown fox jumps over the lazy dog.", `n_predict=128`, `temperature=0`, median-of-3.
 - V1 quants (standard only): `F16 · Q8_0 · Q6_K · Q5_K_M · Q5_K_S · Q4_K_M · Q4_K_S · Q3_K_M · Q3_K_S · Q2_K`; IQ quants deferred to V2.
 - V1 concurrency: `n = 1/2/4` (n=8 dropped — CUDA OOM on 11 GiB GPUs).
-- Locked baselines (Q4_K_S): llm2 41.39 tok/s @ `-t 12`; vps 33.52 tok/s @ `-t 12`; DRAM BW llm2 39.21 / vps 19.53 GB/s.
+- Locked baselines (Q4_K_S): Rig A 41.39 tok/s @ `-t 12`; Rig B 33.52 tok/s @ `-t 12`; DRAM BW Rig A 39.21 / Rig B 19.53 GB/s.
 - Prose docs: `README.md` + `docs/knowledge.md` (+ this file); `reports/` and `docs/orchestration.md` are gitignored.

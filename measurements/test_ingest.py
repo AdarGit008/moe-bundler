@@ -10,11 +10,13 @@ Run:  python3 -m unittest measurements/test_ingest.py -v
    or python3 measurements/test_ingest.py
 """
 
+import io
 import json
 import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -41,14 +43,14 @@ def synthetic_result(check_only=False):
         "timestamp_utc": "2027-01-01T00:00:00Z",
         "check_only": check_only,
         "model": {
-            "path": "~/models/qwen4-q4ks/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
-            "ple": "~/models/qwen4-ista/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+            "path": "<models_dir>/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+            "ple": "<models_dir>/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
             "expert_count": 256,
             "top_k": 8,
             "blocks": 40,
         },
         "server": {
-            "binary": "~/src/llama-333ab2e/build/bin/llama-server",
+            "binary": "<llama_build>/llama-333ab2e/bin/llama-server",
             "flags": "-c 4096 -ngl 99 -ncmoe 22 -fa on -lm none --host 127.0.0.1 --port 8080",
             "host": "127.0.0.1",
             "port": 8080,
@@ -322,7 +324,7 @@ class IngestTest(unittest.TestCase):
         result_path.write_text(json.dumps(synthetic_result(False)))
         info = ingest.ingest_bench_result(self.db, result_path, "rig-a")
         self.assertEqual(info["role"], "rig-a")
-        self.assertEqual(info["machine"], "llm2-srv")
+        self.assertEqual(info["machine"], "rig-a")
         self.assertEqual(info["status"], "complete")
         self.assertEqual(info["sweep_rows"], 4)
         self.assertEqual(info["concurrent_rows"], 3)
@@ -332,7 +334,7 @@ class IngestTest(unittest.TestCase):
         run = runs[0]
         self.assertEqual(run["status"], "complete")
         self.assertEqual(run["role"], "rig-a")
-        self.assertEqual(run["machine"], "llm2-srv")
+        self.assertEqual(run["machine"], "rig-a")
         self.assertEqual(run["harness"], "bench/microbench.py")
         self.assertEqual(run["template_path"], "/tmp/synthetic-template.json")
         self.assertEqual(run["timestamp_utc"], "2027-01-01T00:00:00Z")
@@ -345,7 +347,7 @@ class IngestTest(unittest.TestCase):
         self.assertIsNotNone(run["recipe_id"])
 
         # machine was auto-created for the role with arch fields
-        m = self.q("SELECT * FROM machines WHERE host_alias='llm2-srv'")[0]
+        m = self.q("SELECT * FROM machines WHERE host_alias='rig-a'")[0]
         self.assertEqual(m["role_alias"], "rig-a")
         self.assertEqual(m["logical_cores"], 12)
         self.assertEqual(m["avx"], 1)
@@ -429,7 +431,7 @@ class IngestTest(unittest.TestCase):
 
         # recipe parsed from server/bench
         recipe = self.q("SELECT * FROM recipes")[0]
-        self.assertEqual(recipe["machine"], "llm2-srv")
+        self.assertEqual(recipe["machine"], "rig-a")
         self.assertEqual(recipe["llama_cpp_commit"], "333ab2e")
         self.assertEqual(recipe["context"], 4096)
         self.assertIsNone(recipe["parallel"])
@@ -517,6 +519,196 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.count("sim_cells"), 2)
         self.assertEqual(self.count("sim_summary"), 2)
         self.assertEqual(self.count("sim_designs"), 1)
+
+    # -- prehoc design_id normalization / FK join --------------------------
+    def test_prehoc_sim_rows_join_bundle_designs(self):
+        designs, sim = synthetic_prehoc()
+        designs_path = self.tmp / "designs.json"
+        sim_path = self.tmp / "sim_results.json"
+        designs_path.write_text(json.dumps(designs))
+        sim_path.write_text(json.dumps(sim))
+        ingest.ingest_prehoc(self.db, designs_path, sim_path)
+        # sim_results.json carries "cyclic_K64_B4_m8_r1.0"; it must normalize
+        # to the bundle_designs key "cyclic_K64_B4_m8".
+        self.assertEqual(
+            self.q("SELECT design_id FROM sim_designs")[0]["design_id"],
+            "cyclic_K64_B4_m8",
+        )
+        orphans = self.q(
+            "SELECT COUNT(*) AS c FROM sim_cells s "
+            "LEFT JOIN bundle_designs b ON b.design_id = s.design_id "
+            "WHERE b.design_id IS NULL"
+        )[0]["c"]
+        self.assertEqual(orphans, 0)
+        for table in ("sim_designs", "sim_cells", "sim_rows_per_expert",
+                      "sim_worst_case", "sim_summary"):
+            bad = self.q(
+                f"SELECT COUNT(*) AS c FROM {table} s "
+                "LEFT JOIN bundle_designs b ON b.design_id = s.design_id "
+                "WHERE b.design_id IS NULL"
+            )[0]["c"]
+            self.assertEqual(bad, 0, f"orphan rows in {table}")
+
+    # -- bench-result baseline idempotency when numbers change -------------
+    def test_bench_result_reingest_changed_numbers_replaces_baselines(self):
+        result_path = self.tmp / "result.json"
+        result = synthetic_result(False)
+        result["bw"]["gbps"] = 39.25
+        result_path.write_text(json.dumps(result))
+        ingest.ingest_bench_result(self.db, result_path, "rig-a")
+        before = self.count("baselines")
+        self.assertEqual(
+            self.q("SELECT value FROM baselines "
+                   "WHERE metric='dram_read_bw_gbps'")[0]["value"],
+            39.25,
+        )
+        # Mutate the result file and re-ingest: baselines must stay constant
+        # (old bench_result_* rows for this source_path are replaced).
+        result["bw"]["gbps"] = 40.0
+        result["bw"]["bytes_per_second"] = 40000000000.0
+        result_path.write_text(json.dumps(result))
+        ingest.ingest_bench_result(self.db, result_path, "rig-a")
+        self.assertEqual(self.count("baselines"), before)
+        bw_rows = self.q(
+            "SELECT value FROM baselines WHERE metric='dram_read_bw_gbps'"
+        )
+        self.assertEqual(len(bw_rows), 1)
+        self.assertAlmostEqual(bw_rows[0]["value"], 40.0)
+
+    # -- path sanitization (no account/home leakage) -----------------------
+    def test_bench_result_sanitizes_home_paths(self):
+        result = synthetic_result(True)
+        result["template"] = "/home/alice/proj/bench/template.json"
+        result["model"]["path"] = "/home/alice/models/m-Q4_K_S-00001-of-00002.gguf"
+        result["model"]["ple"] = "/home/alice/models/ngram-Q8_0.gguf"
+        result["server"]["binary"] = "/home/alice/llama-333ab2e/bin/llama-server"
+        result["bench"]["out_dir"] = "/home/alice/out"
+        result_path = self.tmp / "home-result.json"
+        result_path.write_text(json.dumps(result))
+        ingest.ingest_bench_result(self.db, result_path, "dev")
+        run = self.q("SELECT * FROM runs")[0]
+        self.assertEqual(run["template_path"], "~/proj/bench/template.json")
+        self.assertEqual(run["model_path"], "~/models/m-Q4_K_S-00001-of-00002.gguf")
+        self.assertEqual(run["ple_path"], "~/models/ngram-Q8_0.gguf")
+        self.assertEqual(run["server_binary"], "~/llama-333ab2e/bin/llama-server")
+        self.assertEqual(run["out_dir"], "~/out")
+        shard = self.q("SELECT path FROM model_shards WHERE role='main'")[0]
+        self.assertEqual(shard["path"], "~/models/m-Q4_K_S-00001-of-00002.gguf")
+        recipe = self.q("SELECT binary FROM recipes")[0]
+        self.assertEqual(recipe["binary"], "~/llama-333ab2e/bin/llama-server")
+        self._assert_no_leaks()
+
+    # -- seed determinism / no gitignored dependencies ---------------------
+    def _assert_no_leaks(self):
+        needles = ("alice", "/home/")
+        tables = [
+            r["name"] for r in self.q(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        ]
+        for table in tables:
+            cur = sqlite3.connect(str(self.db)).execute(f"SELECT * FROM {table}")
+            cols = [d[0] for d in cur.description]
+            for row in cur:
+                for col, val in zip(cols, row):
+                    if isinstance(val, str):
+                        for needle in needles:
+                            self.assertNotIn(
+                                needle, val,
+                                f"leak {needle!r} in {table}.{col}",
+                            )
+
+    def _fresh_clone_repo(self):
+        """Minimal repo containing only committed docs (no gitignored files)."""
+        root = self.tmp / "fresh-clone"
+        (root / "docs").mkdir(parents=True)
+        for rel in ("AGENTS.md", "README.md", "docs/knowledge.md"):
+            (root / rel).write_text((ingest.REPO_ROOT / rel).read_text())
+        return root
+
+    def test_seed_fresh_clone_zero_warnings(self):
+        root = self._fresh_clone_repo()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            counts = ingest.seed(self.db, root)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(counts["facts"], 72)
+        self.assertEqual(counts["facts_missing"], 0)
+        self.assertEqual(self.count("facts"), 72)
+        self.assertEqual(counts["machines"], 2)
+        self.assertEqual(counts["models"], 3)
+        self.assertEqual(counts["recipes"], len(
+            self.q("SELECT name FROM recipes")
+        ))
+        # Committed quotes keep their source_path; gitignored/absent origins
+        # fall back to '(not in repo)' with the doc name in note.
+        committed = self.q(
+            "SELECT COUNT(*) AS c FROM facts "
+            "WHERE source_path IN ('AGENTS.md','README.md','docs/knowledge.md')"
+        )[0]["c"]
+        self.assertEqual(committed, 25)
+        fallback = self.q(
+            "SELECT note FROM facts WHERE source_path='(not in repo)'"
+        )
+        self.assertEqual(len(fallback), 47)
+        self.assertTrue(all("[origin: " in r["note"] for r in fallback))
+        self._assert_no_leaks()
+
+    def test_seed_idempotent_double_run(self):
+        root = self._fresh_clone_repo()
+        ingest.seed(self.db, root)
+        tables = ("machines", "models", "model_shards", "recipes", "baselines",
+                  "facts", "artifacts", "bundle_designs")
+        first = {t: self.count(t) for t in tables}
+        ingest.seed(self.db, root)
+        second = {t: self.count(t) for t in tables}
+        self.assertEqual(first, second)
+        self.assertEqual(self.count("facts"), 72)
+        aliases = {r["host_alias"] for r in self.q("SELECT host_alias FROM machines")}
+        self.assertEqual(aliases, {"rig-a", "rig-b"})
+
+    # -- CLI ordering / subcommands ----------------------------------------
+    def test_cli_db_after_subcommand(self):
+        db2 = self.tmp / "after.db"
+        rc = ingest.main(["init", "--db", str(db2)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(db2.exists())
+        rc = ingest.main(["--db", str(db2), "init"])
+        self.assertEqual(rc, 0)
+
+    def test_cli_subcommands_bench_result_prehoc_seed(self):
+        db2 = self.tmp / "cli-all.db"
+        self.assertEqual(ingest.main(["init", "--db", str(db2)]), 0)
+        result_path = self.tmp / "cli-result.json"
+        result_path.write_text(json.dumps(synthetic_result(False)))
+        rc = ingest.main([
+            "bench-result", str(result_path), "--role", "rig-a",
+            "--db", str(db2),
+        ])
+        self.assertEqual(rc, 0)
+        designs, sim = synthetic_prehoc()
+        designs_path = self.tmp / "cli-designs.json"
+        sim_path = self.tmp / "cli-sim.json"
+        designs_path.write_text(json.dumps(designs))
+        sim_path.write_text(json.dumps(sim))
+        rc = ingest.main([
+            "prehoc", "--designs", str(designs_path), "--sim", str(sim_path),
+            "--db", str(db2),
+        ])
+        self.assertEqual(rc, 0)
+        rc = ingest.main(["seed", "--db", str(db2)])
+        self.assertEqual(rc, 0)
+        conn = sqlite3.connect(str(db2))
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM bundle_designs").fetchone()[0], 1
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0], 72
+            )
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

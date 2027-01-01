@@ -9,9 +9,10 @@ for positional arguments and relative to the repo root for internal defaults):
     python3 measurements/ingest.py prehoc
     python3 measurements/ingest.py seed
 
-All subcommands accept `--db PATH` (default: measurements/measurements.db next
-to this script). Python 3 standard library only (sqlite3, json, argparse,
-hashlib, pathlib, re, time) — no pip deps, no YAML, no prose docs.
+All subcommands accept `--db PATH` before or after the subcommand name
+(default: measurements/measurements.db next to this script). Python 3 standard
+library only (sqlite3, json, argparse, hashlib, pathlib, re, time) — no pip
+deps, no YAML, no prose docs.
 
 Design rules encoded here:
   * Schema lives in measurements/schema.sql; this script never creates tables
@@ -23,7 +24,9 @@ Design rules encoded here:
   * Idempotency:
       - bench-result: run_key = role|result_path|timestamp_utc|status; an
         existing run with the same key is deleted (children cascade) and
-        re-inserted, so re-ingesting the same file produces no duplicate rows.
+        re-inserted, and prior bench_result_* baselines for the same
+        source_path are replaced in the same transaction, so re-ingesting a
+        file (even with changed numbers) produces no duplicate or stale rows.
       - prehoc: clears the prehoc-generated tables and re-inserts both JSON
         files, so a regenerated designs.json/sim_results.json (e.g. updated
         expert_bytes) replaces stale rows.
@@ -51,11 +54,11 @@ REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_DB = SCRIPT_DIR / "measurements.db"
 SCHEMA_PATH = SCRIPT_DIR / "schema.sql"
 
-# role -> curated machine host_alias. rig-a is llm2-srv (i7-3930K, AVX only),
-# rig-b is vps-srv (Xeon E5-2696 v2, AVX+F16C), dev is the local developer
-# machine (NOT a rig; used for harness --check verification runs).
-ROLE_MACHINE = {"rig-a": "llm2-srv", "rig-b": "vps-srv", "dev": "dev"}
-ROLE_EXPECTED_CPU = {"rig-a": "i7-3930K", "rig-b": "E5-2696", "dev": "EPYC"}
+# Public harness roles: rig-a / rig-b are hardware-sample testbeds, dev is a
+# non-rig machine used for harness verification. Role -> machine resolution is
+# data-driven through the machines table (role_alias -> host_alias); no host
+# name or CPU model is hardcoded here.
+ROLES = ("rig-a", "rig-b", "dev")
 
 HARNESS_NAME = "bench/microbench.py"
 MODEL_BASE_NAME = "Qwen4-35B-A3B-GSQ-RCO"
@@ -84,6 +87,30 @@ def display_path(path, repo_root=REPO_ROOT):
         return p.resolve().relative_to(Path(repo_root).resolve()).as_posix()
     except (ValueError, OSError):
         return str(p)
+
+
+def _sanitize_path(path):
+    """Replace any absolute home prefix with "~/" before storing a path.
+
+    Stored paths must never leak an account name: `/home/<user>/...`,
+    `/Users/<user>/...` and `/root/...` collapse to `~/...`.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+    m = re.match(r"^/(?:home|Users)/[^/]+(?=/|$)", path)
+    if m:
+        rest = path[m.end():]
+        return "~" + rest if rest else "~"
+    if path == "/root":
+        return "~"
+    if path.startswith("/root/"):
+        return "~" + path[len("/root"):]
+    return path
+
+
+def _display(path, repo_root=REPO_ROOT):
+    """Repo-relative display path with any home prefix sanitized to "~/"."""
+    return _sanitize_path(display_path(path, repo_root))
 
 
 def sha256_file(path):
@@ -156,7 +183,7 @@ def artifact_upsert(conn, path, kind, note=None, display=None):
     p = Path(path)
     if not p.exists():
         return None
-    rel = display if display else display_path(p)
+    rel = _sanitize_path(display if display else display_path(p))
     data = {
         "path": rel,
         "kind": kind,
@@ -240,10 +267,10 @@ def _infer_commit(binary_path):
 def _ensure_machine(conn, role, arch, result_path):
     """Resolve (or create) the machine row for a harness role.
 
-    Seeded DBs already have role_alias mappings (rig-a -> llm2-srv, rig-b ->
-    vps-srv). In a fresh/test DB the known mapping is inserted. Missing curated
-    fields (e.g. the dev machine) are filled from the harness arch section.
-    Returns (host_alias, warning_text_or_None).
+    Role -> machine resolution goes through the machines table (role_alias ->
+    host_alias). If the role has no machine row yet (fresh/test DB), one is
+    created with host_alias = role and a neutral hardware description, then
+    the harness arch section fills the observed CPU fields. Returns host_alias.
     """
     row = conn.execute(
         "SELECT host_alias FROM machines WHERE role_alias = ?", (role,)
@@ -251,7 +278,7 @@ def _ensure_machine(conn, role, arch, result_path):
     if row:
         host = row["host_alias"]
     else:
-        host = ROLE_MACHINE.get(role, role)
+        host = role
         now = now_utc()
         conn.execute(
             "INSERT INTO machines(host_alias, role_alias, display_name, source_path, "
@@ -263,7 +290,7 @@ def _ensure_machine(conn, role, arch, result_path):
                 host,
                 role,
                 "DEV machine (not a rig)" if role == "dev" else host,
-                display_path(result_path),
+                _display(result_path),
                 (
                     "DEV machine (not a rig): auto-created from bench/microbench.py "
                     "result ingestion; used for harness verification."
@@ -295,15 +322,7 @@ def _ensure_machine(conn, role, arch, result_path):
         "WHERE host_alias=?",
         (model_name, logical_cores, avx, avx2, f16c, fma, now_utc(), host),
     )
-
-    warning = None
-    expected = ROLE_EXPECTED_CPU.get(role)
-    if expected and model_name and expected.lower() not in model_name.lower():
-        warning = (
-            f"arch model_name {model_name!r} does not contain expected "
-            f"{expected!r} for role {role}; machine row kept as {host}"
-        )
-    return host, warning
+    return host
 
 
 def _find_model_id(conn, model_path, quant, expert_count, top_k):
@@ -344,6 +363,7 @@ def _ensure_model(conn, model_info, result_path):
     top_k = model_info.get("top_k")
     blocks = model_info.get("blocks")
     quant = _infer_quant(path_text) or "unknown"
+    disp_result = _display(result_path)
 
     model_id = _find_model_id(conn, path_text, quant, expert_count, top_k)
     if model_id is None:
@@ -367,8 +387,8 @@ def _ensure_model(conn, model_info, result_path):
                 "layers": blocks,
                 "expert_count": expert_count,
                 "top_k": top_k,
-                "provenance": f"created from bench result {display_path(result_path)}",
-                "source_path": display_path(result_path),
+                "provenance": f"created from bench result {disp_result}",
+                "source_path": disp_result,
                 "notes": "auto-created by ingest.py bench-result; expert_bytes unknown from result.json",
             }
             _upsert(conn, "models", data, ["name", "quant"])
@@ -383,12 +403,13 @@ def _ensure_model(conn, model_info, result_path):
     model_id, name, quant = row["model_id"], row["name"], row["quant"]
 
     # Keep observed shard paths as provenance variants (no byte counts invented).
-    for shard_no, role, shard_path in (
+    for shard_no, role, raw_shard_path in (
         (1, "main", path_text),
         (2, "ple", ple_text),
     ):
-        if not shard_path:
+        if not raw_shard_path:
             continue
+        shard_path = _sanitize_path(raw_shard_path)
         exists = conn.execute(
             "SELECT 1 FROM model_shards WHERE model_id = ? AND path = ?",
             (model_id, shard_path),
@@ -403,7 +424,7 @@ def _ensure_model(conn, model_info, result_path):
                     role,
                     shard_path,
                     "observed in bench/microbench.py result.json (bytes not recorded in result)",
-                    display_path(result_path),
+                    disp_result,
                 ),
             )
     return model_id, name, quant
@@ -416,7 +437,8 @@ def _ensure_recipe(conn, role, machine, model_id, model_name, quant, result,
     bench = result.get("bench") or {}
     sweep = result.get("sweep") or {}
     flags = server.get("flags")
-    binary = server.get("binary")
+    binary = _sanitize_path(server.get("binary"))
+    disp_result = _display(result_path)
     threads = sweep.get("concurrent_threads") if isinstance(sweep, dict) else None
     parallel = _parse_flag_int(flags, ["--parallel", "-np"])
     context = _parse_flag_int(flags, ["-c", "--ctx-size"])
@@ -441,7 +463,7 @@ def _ensure_recipe(conn, role, machine, model_id, model_name, quant, result,
         "threads": threads,
         "parallel": parallel,
         "context": context,
-        "source_path": display_path(result_path),
+        "source_path": disp_result,
         "source_quote": None,
         "notes": notes,
         "created_at": now_utc(),
@@ -510,7 +532,7 @@ def ingest_bench_result(db_path, result_path, role):
     concurrent = result.get("concurrent") or {}
 
     timestamp = result.get("timestamp_utc") or now_utc()
-    disp_result = display_path(result_path)
+    disp_result = _display(result_path)
     check_only = bool(result.get("check_only", False))
     status = "check_only" if check_only else "complete"
     run_key = f"{role}|{disp_result}|{timestamp}|{status}"
@@ -518,7 +540,7 @@ def ingest_bench_result(db_path, result_path, role):
     conn = connect(db_path)
     try:
         with conn:
-            machine, machine_warning = _ensure_machine(conn, role, arch, result_path)
+            machine = _ensure_machine(conn, role, arch, result_path)
             model_id, model_name, quant = _ensure_model(conn, model_info, result_path)
             recipe_id = _ensure_recipe(
                 conn, role, machine, model_id, model_name, quant,
@@ -531,19 +553,24 @@ def ingest_bench_result(db_path, result_path, role):
                 sweep.get("concurrent_threads") if isinstance(sweep, dict) else None
             )
             notes = []
-            if machine_warning:
-                notes.append(machine_warning)
             if not result.get("timestamp_utc"):
                 notes.append("timestamp_utc missing; ingestion time used")
             notes_text = "; ".join(notes) if notes else None
 
             # Re-ingest replaces the prior run and cascades to child tables.
             conn.execute("DELETE FROM runs WHERE run_key = ?", (run_key,))
+            # Replace this file's measured baselines too, so changed numbers in
+            # a re-read result.json do not accumulate stale bench_result_* rows.
+            conn.execute(
+                "DELETE FROM baselines WHERE source_path = ? "
+                "AND label LIKE 'bench_result_%'",
+                (disp_result,),
+            )
 
             run_data = {
                 "run_key": run_key,
                 "harness": result.get("harness") or HARNESS_NAME,
-                "template_path": result.get("template"),
+                "template_path": _sanitize_path(result.get("template")),
                 "result_path": disp_result,
                 "timestamp_utc": timestamp,
                 "machine": machine,
@@ -557,11 +584,11 @@ def ingest_bench_result(db_path, result_path, role):
                 "n_predict": bench.get("n_predict"),
                 "repeats": bench.get("repeats"),
                 "load_guard": _int_bool(bench.get("load_guard")),
-                "out_dir": bench.get("out_dir"),
+                "out_dir": _sanitize_path(bench.get("out_dir")),
                 "prompt_chars": bench.get("prompt_chars"),
-                "model_path": model_info.get("path"),
-                "ple_path": model_info.get("ple"),
-                "server_binary": server.get("binary"),
+                "model_path": _sanitize_path(model_info.get("path")),
+                "ple_path": _sanitize_path(model_info.get("ple")),
+                "server_binary": _sanitize_path(server.get("binary")),
                 "server_flags": server.get("flags"),
                 "server_host": server.get("host"),
                 "server_port": server.get("port"),
@@ -912,6 +939,20 @@ def _stat(cell, metric, field):
     return sub.get(field)
 
 
+def _sim_design_id(design):
+    """Canonical design_id shared by designs.json and sim_results.json.
+
+    designs.json entries use id = "{construction}_K{K}_B{B}_m{m}"; sim_results
+    entries carry a suffixed replication label (e.g. "_r1.0"). Normalizing to
+    the canonical key lets sim_* rows reference bundle_designs(design_id).
+    """
+    construction = design.get("construction")
+    k, b, m = design.get("K"), design.get("B"), design.get("m")
+    if None not in (construction, k, b, m):
+        return f"{construction}_K{k}_B{b}_m{m}"
+    return design.get("design_id") or design.get("id")
+
+
 def ingest_prehoc(db_path, designs_path=None, sim_path=None,
                   designs_source=None, sim_source=None, source_note=None):
     """Ingest prehoc/designs.json + prehoc/sim_results.json.
@@ -954,13 +995,13 @@ def ingest_prehoc(db_path, designs_path=None, sim_path=None,
                 display=disp_sim,
             )
 
-            conn.execute("DELETE FROM bundle_designs")
-            conn.execute("DELETE FROM sim_meta")
-            conn.execute("DELETE FROM sim_cells")
-            conn.execute("DELETE FROM sim_rows_per_expert")
-            conn.execute("DELETE FROM sim_worst_case")
             conn.execute("DELETE FROM sim_summary")
+            conn.execute("DELETE FROM sim_worst_case")
+            conn.execute("DELETE FROM sim_rows_per_expert")
+            conn.execute("DELETE FROM sim_cells")
             conn.execute("DELETE FROM sim_designs")
+            conn.execute("DELETE FROM sim_meta")
+            conn.execute("DELETE FROM bundle_designs")
 
             design_count = 0
             for entry in entries:
@@ -985,7 +1026,7 @@ def ingest_prehoc(db_path, designs_path=None, sim_path=None,
             summary_acc = {}
             for sd in sim_designs:
                 dd = sd.get("design") or {}
-                design_id = dd.get("design_id") or dd.get("id")
+                design_id = _sim_design_id(dd)
                 conn.execute(
                     "INSERT INTO sim_designs(design_id, source_path, construction, k, b, m, "
                     "replication_r, full_coverage, expert_bytes, trials, seed) "
@@ -1192,7 +1233,7 @@ def _seed_facts(repo_root):
         ("f16c_red_herring", None, "docs/knowledge.md",
          "- **F16C is a red herring.** FP16→FP32 uses a 256 KB lookup table even on F16C CPUs (PR #30343, present in our commit); IQ quants dequantize in the integer domain. There is no \"skip F16\" flag.",
          "Root cause: no skip-F16 flag; F16C is not the bottleneck."),
-        ("llm2_avx_only_compute", "llm2-srv", "docs/knowledge.md",
+        ("llm2_avx_only_compute", "rig-a", "docs/knowledge.md",
          "- **llm2's real limit = AVX-only (no AVX2/FMA) on the IQ codebook dequant.** Proof: at -t1, x is nearly tied (7.8 vs 7.6) despite llm2 having 2× DRAM BW → per-core *compute-bound*, not bandwidth-bound.",
          "llm2 compute-bound on IQ codebook dequant."),
         ("q4ks_cheap_dequant", None, "docs/knowledge.md",
@@ -1230,22 +1271,22 @@ def _seed_facts(repo_root):
         ("ngram_unused_baseline", None, "docs/orchestration.md",
          "Finding: `--ple` accepted but ngram shard tensors 'unused' → baseline is no-ngram/no-spec",
          "D2 baseline note: --ple accepted but ngram tensors unused; no-spec/MTP off."),
-        ("ab_llm2_q4ks", "llm2-srv", "docs/orchestration.md",
+        ("ab_llm2_q4ks", "rig-a", "docs/orchestration.md",
          "x = 39.50 @-t6, 41.64 @-t12 -> **+39%/+40% vs IQ3_XXS (28.42/29.73)**. User's 'more weights -> BW-bound' intuition CONFIRMED (and bigger than the predicted 'wash').",
          "llm2 Q4_K_S A/B intermediate numbers."),
-        ("ab_vps_q4ks_slower", "vps-srv", "docs/orchestration.md",
+        ("ab_vps_q4ks_slower", "rig-b", "docs/orchestration.md",
          "Q4_K_S @-t24 = 31.46 (-16.4% vs 37.61); @-t12 = 33.56. Same-session IQ3 control: 37.13@-t24, 38.72@-t12.",
          "vps Q4_K_S A/B slower; same-session IQ3 control."),
         ("symmetric_crossover", None, "docs/orchestration.md",
          "Symmetric crossover CONFIRMED: llm2 (compute-bound) +40%, vps (BW-bound) -13~16%.",
          "Symmetric crossover confirmation."),
-        ("locked_resweep_vps", "vps-srv", "docs/orchestration.md",
+        ("locked_resweep_vps", "rig-b", "docs/orchestration.md",
          "- vps: -t1 13.12 / -t6 32.27 / -t12 33.52 (best) / -t16 32.65 / -t24 31.80. **LOCK: 33.52 @ -t12.**",
          "Clean re-sweep locked vps baseline."),
-        ("locked_resweep_llm2", "llm2-srv", "docs/orchestration.md",
+        ("locked_resweep_llm2", "rig-a", "docs/orchestration.md",
          "- llm2: -t1 13.76 / -t6 38.59 / -t12 41.39 (best). **LOCK: 41.39 @ -t12.**",
          "Clean re-sweep locked llm2 baseline."),
-        ("ht_hurts_vps", "vps-srv", "docs/orchestration.md",
+        ("ht_hurts_vps", "rig-b", "docs/orchestration.md",
          "- vps -t12 > -t24 (HT hurts on BW-bound box) confirmed clean.",
          "HT hurts vps at -t24."),
         ("phase1_quant_insight", None, "docs/orchestration.md",
@@ -1281,50 +1322,50 @@ def _seed_facts(repo_root):
         ("thread_scaling_compute_bound", None, "docs/orchestration.md",
          "- Thread scaling compute-bound: 3.65x (llm2 1->6), 4.77x (vps 1->12); HT adds only +4.6%/+3.5%.",
          "Thread scaling numbers."),
-        ("vps_win_cores", "vps-srv", "docs/orchestration.md",
+        ("vps_win_cores", "rig-b", "docs/orchestration.md",
          "- vps win = 12 vs 6 physical cores (2x cores -> 1.27x tokens; vps 12-core parallel eff ~40%, BW-starved).",
          "vps advantage explained by physical core count."),
         ("user_claim_refuted", None, "docs/orchestration.md",
          "- User claim 'BW-bound / threads don't matter' REFUTED at n=1 (compute-bound); TRUE only in high-concurrency regime.",
          "n=1 is compute-bound; BW-bound claim only high concurrency."),
 
-        # --- reports/recon-llm2-srv.md ---
-        ("llm2_ram_speed_unverified", "llm2-srv", "reports/recon-llm2-srv.md",
+        # --- reports/recon-rig-a.md ---
+        ("llm2_ram_speed_unverified", "rig-a", "reports/recon-rig-a.md",
          "- **RAM type / speed: NOT VERIFIED on-box.** `sudo -n dmidecode -t 17` -> `sudo: interactive authentication is required`; `/sys/firmware/dmi/tables/DMI` is `-r-------- root root` (`Permission denied`); `lshw` not installed. Platform inference only: i7-3930K is LGA2011/X79, DDR3 quad-channel, official max DDR3-1600. Do not quote a number as measured.",
          "llm2 DRAM type/speed unverified."),
-        ("iq3_mixed_quant_llm2", None, "reports/recon-llm2-srv.md",
+        ("iq3_mixed_quant_llm2", None, "reports/recon-rig-a.md",
          "- Across 41 blocks: 911 tensors in part 1, types: Q6_K 10, BF16 78, F32 335, Q4_K 31, IQ3_S 66, Q8_0 280, IQ2_XXS 11, IQ4_XS 20, IQ1_M 2, Q5_K 37, IQ2_XS 9, IQ2_S 22, IQ3_XXS 10.",
          "IQ3_XXS GGUF shard 1 has 911 tensors, per-layer mixed quant types."),
-        ("iq3_expert_bytes_total", None, "reports/recon-llm2-srv.md",
+        ("iq3_expert_bytes_total", None, "reports/recon-rig-a.md",
          "- **Total expert bytes = 12,561,940,480 B = 11.70 GiB** over 41 blocks. Excluding MTP block 40:",
          "IQ3_XXS total expert bytes 41 blocks; excludes blk.40 next line."),
-        ("iq3_expert_bytes_40layers", None, "reports/recon-llm2-srv.md",
+        ("iq3_expert_bytes_40layers", None, "reports/recon-rig-a.md",
          "**12,108,955,648 B = 11.28 GiB** over the 40 main MoE layers.",
          "IQ3_XXS total expert bytes over 40 main MoE layers."),
-        ("iq3_expert_bytes_layer0", None, "reports/recon-llm2-srv.md",
+        ("iq3_expert_bytes_layer0", None, "reports/recon-rig-a.md",
          "- Per-expert 3-matrix size: layer 0 = **991,232 B (0.945 MiB)**",
          "IQ3_XXS blk.0 per-expert size min."),
-        ("iq3_expert_bytes_mean", None, "reports/recon-llm2-srv.md",
+        ("iq3_expert_bytes_mean", None, "reports/recon-rig-a.md",
          "Mean over the 40 main layers = **1,182,515 B (1.13 MiB)**.",
          "IQ3_XXS mean per-expert bytes over 40 main layers."),
-        ("iq3_per_layer_range", None, "reports/recon-llm2-srv.md",
+        ("iq3_per_layer_range", None, "reports/recon-rig-a.md",
          "- Per-layer expert bytes: min 178 MiB (blk.1, IQ1_M+IQ2_XXS), max 330 MiB (IQ3_S×3), blk.0 = 242.0 MiB.",
          "IQ3_XXS per-layer expert bytes range."),
 
-        # --- reports/recon-vps-srv.md ---
-        ("vps_ram_speed_unverified", "vps-srv", "reports/recon-vps-srv.md",
+        # --- reports/recon-rig-b.md ---
+        ("vps_ram_speed_unverified", "rig-b", "reports/recon-rig-b.md",
          "- DIMM type/speed unreadable (no passwordless sudo; `sudo -n -l` grants only smartctl + a forgejo cat).",
          "vps DRAM type/speed unverified."),
-        ("iq3_mixed_quant_vps", None, "reports/recon-vps-srv.md",
+        ("iq3_mixed_quant_vps", None, "reports/recon-rig-b.md",
          "- Quant is **per-layer mixed**: IQ3_S 60.6% (7.09 GiB), IQ2_S 15.1%, IQ3_XXS 8.2% (only 10/123 expert",
          "IQ3_XXS label is per-layer mixed; sentence continues on next line with remaining percentages."),
-        ("iq3_mixed_quant_vps_cont", None, "reports/recon-vps-srv.md",
+        ("iq3_mixed_quant_vps_cont", None, "reports/recon-rig-b.md",
          "tensors), IQ2_XXS 6.1%, IQ2_XS 5.6%, Q4_K 3.6% (blk.40 MTP), IQ1_M 0.9%.",
          "Continuation of per-layer quant distribution (IQ2_XXS 6.1%, IQ2_XS 5.6%, Q4_K 3.6%, IQ1_M 0.9%)."),
-        ("iq3_expert_bytes_vps", None, "reports/recon-vps-srv.md",
+        ("iq3_expert_bytes_vps", None, "reports/recon-rig-b.md",
          "- Expert bytes total 11.699 GiB (41 blocks) / 11.277 GiB (40 main layers); avg 1,182,515 B/expert",
          "IQ3_XXS expert bytes reference from vps recon."),
-        ("iq3_expert_bytes_range_vps", None, "reports/recon-vps-srv.md",
+        ("iq3_expert_bytes_range_vps", None, "reports/recon-rig-b.md",
          "(~1.13 MiB), range 0.945 (blk.0) – 1.289 MiB (blk.7 all-IQ3_S); 178–330 MiB/layer.",
          "IQ3_XXS per-expert range 0.945-1.289 MiB, per-layer 178-330 MiB."),
 
@@ -1382,7 +1423,7 @@ def _seed_facts(repo_root):
          "V1 concurrency levels; n=8 dropped."),
         ("agents_locked_baselines", None, "AGENTS.md",
          "- Locked baselines (Q4_K_S): Rig A 41.39 tok/s @ `-t 12`; Rig B 33.52 tok/s @ `-t 12`; DRAM BW Rig A 39.21 / Rig B 19.53 GB/s.",
-         "AGENTS.md locked baselines + DRAM BW variant (Rig A=llm2-srv, Rig B=vps-srv)."),
+         "AGENTS.md locked baselines + DRAM BW variant (Rig A=rig-a, Rig B=rig-b)."),
         ("agents_exact_routing", None, "AGENTS.md",
          "10. Exact routing only: no skipped/extra experts; sum per-slot outputs in router order to avoid float drift.",
          "Exact routing invariant."),
@@ -1410,11 +1451,13 @@ def seed(db_path, repo_root=REPO_ROOT):
     try:
         with conn:
             # ---------------- machines ----------------
+            # host_alias = role label (rig-a / rig-b); hardware facts only, no
+            # internal host names, accounts, paths or operational narrative.
             machines = [
                 {
-                    "host_alias": "llm2-srv",
+                    "host_alias": "rig-a",
                     "role_alias": "rig-a",
-                    "display_name": "Rig A — llm2-srv (i7-3930K)",
+                    "display_name": "Rig A (i7-3930K)",
                     "cpu_model": "Intel(R) Core(TM) i7-3930K CPU @ 3.20GHz",
                     "physical_cores": 6,
                     "logical_cores": 12,
@@ -1434,24 +1477,20 @@ def seed(db_path, repo_root=REPO_ROOT):
                     "kernel": "7.0.0-56-generic",
                     "os": "Ubuntu 26.04.1",
                     "governor": "schedutil",
-                    "disk": "SSD /dev/sda4 377G total, 279G free on /home",
+                    "disk": "SSD /dev/sda4 377 GiB total",
                     "notes": (
-                        "Sandy Bridge-E, AVX only (no AVX2/FMA/F16C); 6C/12T (HT). "
-                        "RAM 60.98 GiB (free -h shows 60Gi); swap 31Gi (free -h) vs "
-                        "orchestration.md 32G / /dev/sda2 32G partition; RAM type/speed "
-                        "NOT VERIFIED (no passwordless dmidecode). THP madvise; "
-                        "ulimit -l 8192 kB (--mlock capped). CUDA toolkit 12.4.131, no OpenBLAS. "
-                        "Existing ~/src/llama.cpp @ 4697453 differs from baseline 333ab2e; "
-                        "recon says llm2 has no 333ab2e until built. Stale prior logs "
-                        "(~88 tok/s) used -c 16384 + MTP draft-mtp + -t 6, NOT baseline."
+                        "Sandy Bridge-E, AVX only (no AVX2/FMA/F16C); 6C/12T (HT); "
+                        "60.98 GiB RAM; 31 GiB swap; 1 NUMA node; 12 MiB L3; "
+                        "RTX 2080 Ti 11 GiB (compute capability 7.5); THP madvise; "
+                        "RAM type/speed not verified."
                     ),
-                    "source_path": "reports/recon-llm2-srv.md",
+                    "source_path": "reports/recon-rig-a.md",
                     "updated_at": now,
                 },
                 {
-                    "host_alias": "vps-srv",
+                    "host_alias": "rig-b",
                     "role_alias": "rig-b",
-                    "display_name": "Rig B — vps-srv (Xeon E5-2696 v2)",
+                    "display_name": "Rig B (Xeon E5-2696 v2)",
                     "cpu_model": "Intel Xeon E5-2696 v2 @ 2.50 GHz",
                     "physical_cores": 12,
                     "logical_cores": 24,
@@ -1471,18 +1510,14 @@ def seed(db_path, repo_root=REPO_ROOT):
                     "kernel": "7.0.0-48",
                     "os": "Ubuntu 26.04.1",
                     "governor": "schedutil",
-                    "disk": "Netac SSD 476.9G, 165 GiB free on /home",
+                    "disk": "SSD 476.9 GiB total",
                     "notes": (
-                        "Ivy Bridge-EP, AVX+F16C (no AVX2/FMA/AVX-512); 12C/24T "
-                        "(sibling pairs 12 apart). RAM 121.4 GiB (free -h 121Gi); "
-                        "swap 16G on /dev/sda2 (recon header says 15 GiB swap). "
-                        "DIMM type/speed unreadable. Pre-existing ~/llama.cpp @ 333ab2e "
-                        "built sm_61 (PTX JIT to sm_75) before sm_75 rebuild; 333ab2e "
-                        "baseline confirmed sm_75 (174 ELFs). OLD GTX 1070 benches "
-                        "(~/bench1.log, ~/bench-final.log) are stale and must not be cited. "
-                        "-ncmoe 22 recommended (VRAM budget ~7.82 GiB of 10,645 MiB free)."
+                        "Ivy Bridge-EP, AVX+F16C (no AVX2/FMA/AVX-512); 12C/24T; "
+                        "121.4 GiB RAM; 16 GiB swap; 1 NUMA node; 30 MiB L3; "
+                        "RTX 2080 Ti 11 GiB (compute capability 7.5); "
+                        "DIMM type/speed unreadable."
                     ),
-                    "source_path": "reports/recon-vps-srv.md",
+                    "source_path": "reports/recon-rig-b.md",
                     "updated_at": now,
                 },
             ]
@@ -1616,10 +1651,10 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "imatrix_file": "imatrix.gguf",
                 "imatrix_chunks_count": 1000,
                 "expert_bytes_provenance": (
-                    "reports/recon-llm2-srv.md §4: total 12,561,940,480 B / 41 blocks "
+                    "reports/recon-rig-a.md §4: total 12,561,940,480 B / 41 blocks "
                     "(12,108,955,648 B / 40 main layers); blk.0 991,232 B (0.945 MiB); "
                     "mean over 40 main layers 1,182,515 B (1.13 MiB); "
-                    "reports/recon-vps-srv.md §4: range 0.945-1.289 MiB (blk.7 all-IQ3_S "
+                    "reports/recon-rig-b.md §4: range 0.945-1.289 MiB (blk.7 all-IQ3_S "
                     "= 1,351,680 B). Label IQ3_XXS is per-layer mixed, not uniform."
                 ),
                 "extra_json": json.dumps({
@@ -1675,7 +1710,7 @@ def seed(db_path, repo_root=REPO_ROOT):
                     },
                     "blk40_mtp_expert_bytes": 452984832,
                     "ngram_q8_0": {
-                        "path": "~/models/qwen4-ista/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                        "path": "<models_dir>/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
                         "bytes": 21760487616,
                         "tensor": "per_layer_token_embd.weight [128, 160003584] Q8_0",
                         "loaded_via": "--ple (alias --shard)",
@@ -1686,12 +1721,12 @@ def seed(db_path, repo_root=REPO_ROOT):
                     "graph_notes": "IQ3_XXS label is per-layer mixed (IQ1_M..IQ3_S/IQ3_XXS, blk.40 Q4_K); MTP off still loads blk.40 weights into RAM/VRAM.",
                 }, sort_keys=True),
                 "provenance": (
-                    "reports/recon-llm2-srv.md §4 + reports/recon-vps-srv.md §4 "
+                    "reports/recon-rig-a.md §4 + reports/recon-rig-b.md §4 "
                     "(GGUF metadata/tensor parse read-only); task brief (11.699 GiB/41 "
                     "blocks, 11.277 GiB/40 layers, avg 1,182,515 B/expert, range "
                     "0.945-1.289 MiB)"
                 ),
-                "source_path": "reports/recon-llm2-srv.md",
+                "source_path": "reports/recon-rig-a.md",
                 "notes": (
                     "IQ3_XXS reference build; expert quant is per-layer mixed, NOT "
                     "uniform IQ3_XXS. 41 blocks incl. blk.40 MTP (Q4_K); 40 main MoE "
@@ -1710,9 +1745,9 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "expert_bytes_max": None, "total_expert_bytes": None,
                 "main_shard_bytes": None, "ple_shard_bytes": None,
                 "total_load_bytes": None,
-                "provenance": "reports/recon-vps-srv.md §4: Q3_K_XXS variant present; no metadata or measurements ingested",
-                "source_path": "reports/recon-vps-srv.md",
-                "notes": "Q3_K_XXS variant present in ~/models/qwen4-gsq-rco/ on vps-srv; not measured; no numbers recorded.",
+                "provenance": "reports/recon-rig-b.md §4: Q3_K_XXS variant present; no metadata or measurements ingested",
+                "source_path": "reports/recon-rig-b.md",
+                "notes": "Q3_K_XXS variant present in one model directory (rig-b); not measured; no numbers recorded.",
             }
             for model in (q4ks, iq3, q3):
                 _upsert(conn, "models", model, ["name", "quant"])
@@ -1725,42 +1760,34 @@ def seed(db_path, repo_root=REPO_ROOT):
             iq3_id = model_ids[(MODEL_BASE_NAME, "IQ3_XXS")]
 
             # ---------------- model shards ----------------
+            # Paths are user-specific placeholders (<models_dir>/...); no concrete
+            # machine layout or internal path is stored.
             shards = [
                 (q4ks_id, 1, "main",
-                 "~/models/qwen4-q4ks/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+                 "<models_dir>/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
                  20924383520, None, None, 911, None, None,
-                 "Q4_K_S main shard from task brief/bench/template.json (911 tensors in shard 1; 20,924,383,520 B)",
+                 "Q4_K_S main shard (911 tensors in shard 1; 20,924,383,520 B)",
                  "bench/template.json + task brief"),
                 (q4ks_id, 2, "ple",
-                 "~/models/qwen4-ista/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                 "<models_dir>/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
                  21760487616, "GGUF", 3, 1, 3, None,
                  "shared ngram Q8_0 PLE shard (via --ple); bench/template.json model.ple",
-                 "bench/template.json + reports/recon-llm2-srv.md"),
+                 "bench/template.json + reports/recon-rig-a.md"),
                 (iq3_id, 1, "main",
-                 "~/models/qwen4-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+                 "<models_dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
                  15537914144, "GGUF", 3, 911, 68, 11006752,
-                 "llm2-srv path; GGUF v3 tensors=911 kv=68; split.tensors.count=912 total (1 in part 2)",
-                 "reports/recon-llm2-srv.md"),
-                (iq3_id, 1, "main",
-                 "~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-                 15537914144, "GGUF", 3, 911, None, None,
-                 "vps-srv path; shard 1 15,537,914,144 B (14.47 GiB)",
-                 "reports/recon-vps-srv.md"),
+                 "GGUF v3 tensors=911 kv=68; split.tensors.count=912 total (1 in part 2); shard 1 15,537,914,144 B (14.47 GiB)",
+                 "reports/recon-rig-a.md + reports/recon-rig-b.md"),
                 (iq3_id, 2, "ple",
-                 "~/models/qwen4-ista/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                 "<models_dir>/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
                  21760487616, "GGUF", 3, 1, 3, None,
-                 "llm2-srv part 2 symlink Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf -> ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf; tensor per_layer_token_embd.weight [128,160003584] Q8_0; loaded via --ple",
-                 "reports/recon-llm2-srv.md"),
-                (iq3_id, 2, "ple",
-                 "~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
-                 21760487616, "GGUF", None, 1, None, None,
-                 "vps-srv shard 2 symlink -> ngram Q8_0 PLE (21,760,487,616 B)",
-                 "reports/recon-vps-srv.md"),
+                 "PLE shard (named as IQ3_XXS-00002-of-00002.gguf beside the main shard on one sample box); tensor per_layer_token_embd.weight [128,160003584] Q8_0; loaded via --ple",
+                 "reports/recon-rig-a.md + reports/recon-rig-b.md"),
                 (iq3_id, 2, "ple-bf16-variant",
-                 "~/models/qwen4-ista/ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                 "<models_dir>/ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
                  40960917696, "GGUF", None, None, None, None,
-                 "BF16 ngram variant, not the baseline (38.15 GiB); recorded by recon",
-                 "reports/recon-llm2-srv.md"),
+                 "BF16 ngram variant, not the baseline (38.15 GiB)",
+                 "reports/recon-rig-a.md"),
             ]
             for row in shards:
                 data = {
@@ -1779,22 +1806,22 @@ def seed(db_path, repo_root=REPO_ROOT):
             commit = "333ab2e"
             commit_note = (
                 "commit 333ab2e (full SHA 333ab2e26dcde7a169f85dade54aa1de3845265d "
-                "per reports/recon-vps-srv.md); binary path from recon build plan"
+                "per build notes); binary path stored as a placeholder"
             )
             recipes = [
                 {
                     "name": "v1-locked-q4ks-llm2-t12",
-                    "machine": "llm2-srv",
+                    "machine": "rig-a",
                     "model": f"{MODEL_BASE_NAME} [Q4_K_S]",
                     "model_id": q4ks_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/src/llama-333ab2e/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 12, "parallel": 1, "context": 4096,
                     "source_path": "docs/knowledge.md",
                     "source_quote": "**Locked V1 baselines (Q4_K_S): llm2 41.4 @ -t12 · vps 33.5 @ -t12.**",
                     "notes": (
-                        "Locked V1 baseline recipe for Rig A/llm2-srv. Flags string per "
+                        "Locked V1 baseline recipe for Rig A. Flags string per "
                         "task brief / AGENTS.md; knowledge.md line 27 documents the same "
                         "flags with `--parallel 1` appended (separate variant row). "
                         + commit_note
@@ -1802,17 +1829,17 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "v1-locked-q4ks-vps-t12",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [Q4_K_S]",
                     "model_id": q4ks_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 12, "parallel": 1, "context": 4096,
                     "source_path": "docs/knowledge.md",
                     "source_quote": "**Locked V1 baselines (Q4_K_S): llm2 41.4 @ -t12 · vps 33.5 @ -t12.**",
                     "notes": (
-                        "Locked V1 baseline recipe for Rig B/vps-srv. Flags string per "
+                        "Locked V1 baseline recipe for Rig B. Flags string per "
                         "task brief / AGENTS.md; knowledge.md line 27 documents the same "
                         "flags with `--parallel 1` appended (separate variant row). "
                         + commit_note
@@ -1820,11 +1847,11 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "v1-locked-q4ks-llm2-t12-p1flag",
-                    "machine": "llm2-srv",
+                    "machine": "rig-a",
                     "model": f"{MODEL_BASE_NAME} [Q4_K_S]",
                     "model_id": q4ks_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/src/llama-333ab2e/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": p1_flags,
                     "threads": 12, "parallel": 1, "context": 4096,
                     "source_path": "docs/knowledge.md",
@@ -1833,11 +1860,11 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "v1-locked-q4ks-vps-t12-p1flag",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [Q4_K_S]",
                     "model_id": q4ks_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": p1_flags,
                     "threads": 12, "parallel": 1, "context": 4096,
                     "source_path": "docs/knowledge.md",
@@ -1846,63 +1873,63 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "phase0-iq3-llm2-sweep",
-                    "machine": "llm2-srv",
+                    "machine": "rig-a",
                     "model": f"{MODEL_BASE_NAME} [IQ3_XXS]",
                     "model_id": iq3_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/src/llama-333ab2e/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": None, "parallel": 1, "context": 4096,
                     "source_path": "docs/knowledge.md",
                     "source_quote": "- **IQ3_XXS** (3.25 bpw, main shard 15.54 GB) — expert tensors IQ3_S/IQ2_*, expensive codebook dequant.",
-                    "notes": "Phase-0 IQ3_XXS thread sweep on llm2 (-t1/-t6/-t12); threads vary per point.",
+                    "notes": "Phase-0 IQ3_XXS thread sweep on rig-a (-t1/-t6/-t12); threads vary per point.",
                 },
                 {
                     "name": "phase0-iq3-vps-sweep",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [IQ3_XXS]",
                     "model_id": iq3_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": None, "parallel": 1, "context": 4096,
                     "source_path": "docs/knowledge.md",
                     "source_quote": "- **IQ3_XXS** (3.25 bpw, main shard 15.54 GB) — expert tensors IQ3_S/IQ2_*, expensive codebook dequant.",
-                    "notes": "Phase-0 IQ3_XXS thread sweep on vps (-t1/-t12/-t24); threads vary per point.",
+                    "notes": "Phase-0 IQ3_XXS thread sweep on rig-b (-t1/-t12/-t24); threads vary per point.",
                 },
                 {
                     "name": "phase0-baseline-iq3-llm2-t6",
-                    "machine": "llm2-srv",
+                    "machine": "rig-a",
                     "model": f"{MODEL_BASE_NAME} [IQ3_XXS]",
                     "model_id": iq3_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/src/llama-333ab2e/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 6, "parallel": 1, "context": 4096,
                     "source_path": "docs/orchestration.md",
                     "source_quote": "- [x] Baselines measured (D2): vps 37.77 tok/s; llm2 28.34 tok/s (both sm_75, -lm none, -ncmoe 22, no-ngram, MTP off).",
-                    "notes": "D2 baseline run (x=28.34 tok/s); thread count not stated in D2 bullet, recon plan (b) specified -t 6 for llm2-srv.",
+                    "notes": "D2 baseline run (x=28.34 tok/s); thread count not stated in D2 bullet, build plan specified -t 6 for rig-a.",
                 },
                 {
                     "name": "phase0-baseline-iq3-vps-t24",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [IQ3_XXS]",
                     "model_id": iq3_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 24, "parallel": 1, "context": 4096,
                     "source_path": "docs/orchestration.md",
                     "source_quote": "- [x] Baselines measured (D2): vps 37.77 tok/s; llm2 28.34 tok/s (both sm_75, -lm none, -ncmoe 22, no-ngram, MTP off).",
-                    "notes": "D2 baseline run (x=37.77 tok/s); thread count not stated in D2 bullet, recon plan (b) specified -t 24 for vps-srv.",
+                    "notes": "D2 baseline run (x=37.77 tok/s); thread count not stated in D2 bullet, build plan specified -t 24 for rig-b.",
                 },
                 {
                     "name": "ab-q4ks-vps-t24",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [Q4_K_S]",
                     "model_id": q4ks_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 24, "parallel": 1, "context": 4096,
                     "source_path": "docs/orchestration.md",
@@ -1911,11 +1938,11 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "ab-q4ks-vps-t12",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [Q4_K_S]",
                     "model_id": q4ks_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 12, "parallel": 1, "context": 4096,
                     "source_path": "docs/orchestration.md",
@@ -1924,11 +1951,11 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "ab-iq3-vps-t24",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [IQ3_XXS]",
                     "model_id": iq3_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 24, "parallel": 1, "context": 4096,
                     "source_path": "docs/orchestration.md",
@@ -1937,11 +1964,11 @@ def seed(db_path, repo_root=REPO_ROOT):
                 },
                 {
                     "name": "ab-iq3-vps-t12",
-                    "machine": "vps-srv",
+                    "machine": "rig-b",
                     "model": f"{MODEL_BASE_NAME} [IQ3_XXS]",
                     "model_id": iq3_id,
                     "llama_cpp_commit": commit,
-                    "binary": "~/llama.cpp/build/bin/llama-server",
+                    "binary": "<llama_build>/bin/llama-server",
                     "flags": base_flags,
                     "threads": 12, "parallel": 1, "context": 4096,
                     "source_path": "docs/orchestration.md",
@@ -1959,17 +1986,25 @@ def seed(db_path, repo_root=REPO_ROOT):
             }
 
             # ---------------- facts ----------------
+            # Curated facts are deterministic from the repo alone: quotes whose
+            # source file is committed (AGENTS.md / README.md / docs/knowledge.md)
+            # keep their source_path and are verified verbatim; quotes whose origin
+            # doc is gitignored or absent are stored with the embedded quote and
+            # source_path='(not in repo)' (doc name kept in note), no warning.
             fact_count = 0
             fact_missing = []
             for topic, machine, rel_path, quote, note in _seed_facts(repo_root):
                 src = repo_root / rel_path
-                if not src.exists():
-                    fact_missing.append((rel_path, "missing file"))
-                    continue
-                text = src.read_text()
-                if not _quote_ok(text, quote):
-                    fact_missing.append((rel_path, quote[:80]))
-                    continue
+                if src.exists():
+                    text = src.read_text()
+                    if not _quote_ok(text, quote):
+                        fact_missing.append((rel_path, quote[:80]))
+                        continue
+                    source_path = rel_path
+                    final_note = note
+                else:
+                    source_path = "(not in repo)"
+                    final_note = f"{note} [origin: {rel_path}]"
                 fact_key = hashlib.sha256(
                     json.dumps([rel_path, topic, machine, quote], sort_keys=True).encode()
                 ).hexdigest()[:32]
@@ -1977,9 +2012,9 @@ def seed(db_path, repo_root=REPO_ROOT):
                     "fact_key": fact_key,
                     "topic": topic,
                     "machine": machine,
-                    "source_path": rel_path,
+                    "source_path": source_path,
                     "source_quote": quote,
-                    "note": note,
+                    "note": final_note,
                     "ingested_at": now,
                 }
                 _upsert(conn, "facts", data, ["fact_key"])
@@ -1988,7 +2023,8 @@ def seed(db_path, repo_root=REPO_ROOT):
             counts["facts_missing"] = len(fact_missing)
             if fact_missing:
                 print(
-                    "WARNING: curated fact quotes not found verbatim (skipped): "
+                    "WARNING: curated fact quotes not found verbatim in present "
+                    "source files (skipped): "
                     + "; ".join(f"{p}: {q!r}" for p, q in fact_missing),
                     file=sys.stderr,
                     flush=True,
@@ -2010,10 +2046,10 @@ def seed(db_path, repo_root=REPO_ROOT):
 
             # knowledge.md locked + sweep table
             locked_quote_k = "**Locked V1 baselines (Q4_K_S): llm2 41.4 @ -t12 · vps 33.5 @ -t12.**"
-            b("llm2-srv", "Q4_K_S", 12, 41.4, True, "locked_baseline",
+            b("rig-a", "Q4_K_S", 12, 41.4, True, "locked_baseline",
               "docs/knowledge.md", locked_quote_k,
               "knowledge.md rounded locked baseline (41.4).", locked_llm2_recipe)
-            b("vps-srv", "Q4_K_S", 12, 33.5, True, "locked_baseline",
+            b("rig-b", "Q4_K_S", 12, 33.5, True, "locked_baseline",
               "docs/knowledge.md", locked_quote_k,
               "knowledge.md rounded locked baseline (33.5).", locked_vps_recipe)
             for q, vals, quote in (
@@ -2023,7 +2059,7 @@ def seed(db_path, repo_root=REPO_ROOT):
                  "| llm2 | Q4_K_S | 13.8 | 38.6 | **41.4** | — | — |"),
             ):
                 for t, v in vals:
-                    b("llm2-srv", q, t, v, False, "phase0_sweep_table",
+                    b("rig-a", q, t, v, False, "phase0_sweep_table",
                       "docs/knowledge.md", quote, "knowledge.md x (tok/s), median-of-3")
             for q, vals, quote in (
                 ("IQ3_XXS", [(1, 7.6), (12, 36.3), (24, 37.6)],
@@ -2032,24 +2068,24 @@ def seed(db_path, repo_root=REPO_ROOT):
                  "| vps | Q4_K_S | 13.1 | 32.3 | **33.5** | 32.7 | 31.8 |"),
             ):
                 for t, v in vals:
-                    b("vps-srv", q, t, v, False, "phase0_sweep_table",
+                    b("rig-b", q, t, v, False, "phase0_sweep_table",
                       "docs/knowledge.md", quote, "knowledge.md x (tok/s), median-of-3")
 
             # DRAM BW claims (every source variant preserved)
-            b("llm2-srv", None, None, 39.0, False, "dram_bw_claim",
+            b("rig-a", None, None, 39.0, False, "dram_bw_claim",
               "docs/knowledge.md", "DRAM read BW (measured): llm2 ~39 GB/s · vps ~19 GB/s.",
               "approximate value (~39 GB/s) as printed in knowledge.md",
               metric="dram_read_bw_gbps", n=None, unit="GB/s")
-            b("vps-srv", None, None, 19.0, False, "dram_bw_claim",
+            b("rig-b", None, None, 19.0, False, "dram_bw_claim",
               "docs/knowledge.md", "DRAM read BW (measured): llm2 ~39 GB/s · vps ~19 GB/s.",
               "approximate value (~19 GB/s) as printed in knowledge.md",
               metric="dram_read_bw_gbps", n=None, unit="GB/s")
-            b("llm2-srv", None, None, 39.24, False, "dram_bw_claim",
+            b("rig-a", None, None, 39.24, False, "dram_bw_claim",
               "docs/orchestration.md",
               "Raw DRAM read BW: llm2 39.24 GB/s vs vps 19.34 GB/s (llm2 2.03x faster).",
               "orchestration.md investigation (clean, both rigs)",
               metric="dram_read_bw_gbps", n=None, unit="GB/s")
-            b("vps-srv", None, None, 19.34, False, "dram_bw_claim",
+            b("rig-b", None, None, 19.34, False, "dram_bw_claim",
               "docs/orchestration.md",
               "Raw DRAM read BW: llm2 39.24 GB/s vs vps 19.34 GB/s (llm2 2.03x faster).",
               "orchestration.md investigation (clean, both rigs)",
@@ -2058,22 +2094,22 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "- Locked baselines (Q4_K_S): Rig A 41.39 tok/s @ `-t 12`; "
                 "Rig B 33.52 tok/s @ `-t 12`; DRAM BW Rig A 39.21 / Rig B 19.53 GB/s."
             )
-            b("llm2-srv", None, None, 39.21, False, "dram_bw_claim", "AGENTS.md",
-              agents_quote, "AGENTS.md Rig A (=llm2-srv) DRAM BW variant",
+            b("rig-a", None, None, 39.21, False, "dram_bw_claim", "AGENTS.md",
+              agents_quote, "AGENTS.md Rig A (=rig-a) DRAM BW variant",
               metric="dram_read_bw_gbps", n=None, unit="GB/s")
-            b("vps-srv", None, None, 19.53, False, "dram_bw_claim", "AGENTS.md",
-              agents_quote, "AGENTS.md Rig B (=vps-srv) DRAM BW variant",
+            b("rig-b", None, None, 19.53, False, "dram_bw_claim", "AGENTS.md",
+              agents_quote, "AGENTS.md Rig B (=rig-b) DRAM BW variant",
               metric="dram_read_bw_gbps", n=None, unit="GB/s")
 
             # D2 (IQ3_XXS) baselines with unknown thread count in source
-            b("llm2-srv", "IQ3_XXS", None, 28.34, False, "phase0_baseline_d2",
+            b("rig-a", "IQ3_XXS", None, 28.34, False, "phase0_baseline_d2",
               "docs/orchestration.md",
               "- [x] Baselines measured (D2): vps 37.77 tok/s; llm2 28.34 tok/s (both sm_75, -lm none, -ncmoe 22, no-ngram, MTP off).",
-              "threads not stated in D2 bullet; recon plan (b) specified -t 6 for llm2-srv")
-            b("vps-srv", "IQ3_XXS", None, 37.77, False, "phase0_baseline_d2",
+              "threads not stated in D2 bullet; build plan specified -t 6 for rig-a")
+            b("rig-b", "IQ3_XXS", None, 37.77, False, "phase0_baseline_d2",
               "docs/orchestration.md",
               "- [x] Baselines measured (D2): vps 37.77 tok/s; llm2 28.34 tok/s (both sm_75, -lm none, -ncmoe 22, no-ngram, MTP off).",
-              "threads not stated in D2 bullet; recon plan (b) specified -t 24 for vps-srv")
+              "threads not stated in D2 bullet; build plan specified -t 24 for rig-b")
 
             # Investigation x vs -t line
             inv_quote = (
@@ -2081,11 +2117,11 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "vps 7.63(-t1)/36.34(-t12)/37.61(-t24)."
             )
             for t, v in ((1, 7.78), (6, 28.42), (12, 29.73)):
-                b("llm2-srv", "IQ3_XXS", t, v, False, "phase0_investigation_sweep",
+                b("rig-a", "IQ3_XXS", t, v, False, "phase0_investigation_sweep",
                   "docs/orchestration.md", inv_quote,
                   "orchestration.md investigation clean sweep")
             for t, v in ((1, 7.63), (12, 36.34), (24, 37.61)):
-                b("vps-srv", "IQ3_XXS", t, v, False, "phase0_investigation_sweep",
+                b("rig-b", "IQ3_XXS", t, v, False, "phase0_investigation_sweep",
                   "docs/orchestration.md", inv_quote,
                   "orchestration.md investigation clean sweep")
 
@@ -2094,10 +2130,10 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "x = 39.50 @-t6, 41.64 @-t12 -> **+39%/+40% vs IQ3_XXS (28.42/29.73)**. "
                 "User's 'more weights -> BW-bound' intuition CONFIRMED (and bigger than the predicted 'wash')."
             )
-            b("llm2-srv", "Q4_K_S", 6, 39.50, False, "ab_experiment",
+            b("rig-a", "Q4_K_S", 6, 39.50, False, "ab_experiment",
               "docs/orchestration.md", ab_llm2_quote,
               "llm2 Q4_K_S A/B intermediate @-t6", locked_llm2_recipe)
-            b("llm2-srv", "Q4_K_S", 12, 41.64, False, "ab_experiment",
+            b("rig-a", "Q4_K_S", 12, 41.64, False, "ab_experiment",
               "docs/orchestration.md", ab_llm2_quote,
               "llm2 Q4_K_S A/B intermediate @-t12; line 56 calls this new baseline before clean resweep",
               locked_llm2_recipe)
@@ -2105,16 +2141,16 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "Q4_K_S @-t24 = 31.46 (-16.4% vs 37.61); @-t12 = 33.56. "
                 "Same-session IQ3 control: 37.13@-t24, 38.72@-t12."
             )
-            b("vps-srv", "Q4_K_S", 24, 31.46, False, "ab_experiment",
+            b("rig-b", "Q4_K_S", 24, 31.46, False, "ab_experiment",
               "docs/orchestration.md", ab_vps_quote,
               "vps Q4_K_S A/B @-t24 (SLOWER)", recipe_ids.get("ab-q4ks-vps-t24"))
-            b("vps-srv", "Q4_K_S", 12, 33.56, False, "ab_experiment",
+            b("rig-b", "Q4_K_S", 12, 33.56, False, "ab_experiment",
               "docs/orchestration.md", ab_vps_quote,
               "vps Q4_K_S A/B @-t12", recipe_ids.get("ab-q4ks-vps-t12"))
-            b("vps-srv", "IQ3_XXS", 24, 37.13, False, "ab_control",
+            b("rig-b", "IQ3_XXS", 24, 37.13, False, "ab_control",
               "docs/orchestration.md", ab_vps_quote,
               "same-session IQ3 control @-t24", recipe_ids.get("ab-iq3-vps-t24"))
-            b("vps-srv", "IQ3_XXS", 12, 38.72, False, "ab_control",
+            b("rig-b", "IQ3_XXS", 12, 38.72, False, "ab_control",
               "docs/orchestration.md", ab_vps_quote,
               "same-session IQ3 control @-t12", recipe_ids.get("ab-iq3-vps-t12"))
 
@@ -2128,25 +2164,25 @@ def seed(db_path, repo_root=REPO_ROOT):
                 "**LOCK: 41.39 @ -t12.**"
             )
             for t, v in ((1, 13.12), (6, 32.27), (12, 33.52), (16, 32.65), (24, 31.80)):
-                b("vps-srv", "Q4_K_S", t, v, False, "phase0_clean_resweep",
+                b("rig-b", "Q4_K_S", t, v, False, "phase0_clean_resweep",
                   "docs/orchestration.md", vps_resweep_quote,
                   "clean re-sweep median-of-3", locked_vps_recipe if t == 12 else None)
             for t, v in ((1, 13.76), (6, 38.59), (12, 41.39)):
-                b("llm2-srv", "Q4_K_S", t, v, False, "phase0_clean_resweep",
+                b("rig-a", "Q4_K_S", t, v, False, "phase0_clean_resweep",
                   "docs/orchestration.md", llm2_resweep_quote,
                   "clean re-sweep median-of-3", locked_llm2_recipe if t == 12 else None)
-            b("vps-srv", "Q4_K_S", 12, 33.52, True, "locked_baseline",
+            b("rig-b", "Q4_K_S", 12, 33.52, True, "locked_baseline",
               "docs/orchestration.md", vps_resweep_quote,
               "LOCK: 33.52 @ -t12 (orchestration clean re-sweep)", locked_vps_recipe)
-            b("llm2-srv", "Q4_K_S", 12, 41.39, True, "locked_baseline",
+            b("rig-a", "Q4_K_S", 12, 41.39, True, "locked_baseline",
               "docs/orchestration.md", llm2_resweep_quote,
               "LOCK: 41.39 @ -t12 (orchestration clean re-sweep)", locked_llm2_recipe)
 
             # AGENTS locked baselines (Rig A/B aliases)
-            b("llm2-srv", "Q4_K_S", 12, 41.39, True, "locked_baseline_agents",
+            b("rig-a", "Q4_K_S", 12, 41.39, True, "locked_baseline_agents",
               "AGENTS.md", agents_quote,
               "AGENTS.md Rig A 41.39 tok/s @ -t 12", locked_llm2_recipe)
-            b("vps-srv", "Q4_K_S", 12, 33.52, True, "locked_baseline_agents",
+            b("rig-b", "Q4_K_S", 12, 33.52, True, "locked_baseline_agents",
               "AGENTS.md", agents_quote,
               "AGENTS.md Rig B 33.52 tok/s @ -t 12", locked_vps_recipe)
 
@@ -2173,8 +2209,8 @@ def seed(db_path, repo_root=REPO_ROOT):
                 ("README.md", "markdown"),
                 ("docs/knowledge.md", "markdown"),
                 ("docs/orchestration.md", "markdown"),
-                ("reports/recon-llm2-srv.md", "markdown-report"),
-                ("reports/recon-vps-srv.md", "markdown-report"),
+                ("reports/recon-rig-a.md", "markdown-report"),
+                ("reports/recon-rig-b.md", "markdown-report"),
                 ("reports/phase0-designs.md", "markdown-report"),
                 ("reports/phase0-sim.md", "markdown-report"),
                 ("reports/phase0-microbench.md", "markdown-report"),
@@ -2208,19 +2244,25 @@ def build_parser():
     p_init = sub.add_parser("init", help="create the DB from schema.sql")
     p_init.add_argument("--schema", default=str(SCHEMA_PATH),
                         help="schema SQL path (default: measurements/schema.sql)")
+    p_init.add_argument("--db", default=argparse.SUPPRESS,
+                        help="SQLite DB path (same as global --db)")
 
     p_br = sub.add_parser(
         "bench-result",
         help="ingest a bench/microbench.py result.json for a role",
     )
     p_br.add_argument("result_json", help="path to result.json")
-    p_br.add_argument("--role", required=True, choices=sorted(ROLE_MACHINE),
-                      help="rig-a (llm2-srv) | rig-b (vps-srv) | dev (not a rig)")
+    p_br.add_argument("--db", default=argparse.SUPPRESS,
+                      help="SQLite DB path (same as global --db)")
+    p_br.add_argument("--role", required=True, choices=sorted(ROLES),
+                      help="rig-a | rig-b | dev (dev = non-rig verification machine)")
 
     p_prehoc = sub.add_parser(
         "prehoc",
         help="ingest prehoc/designs.json + prehoc/sim_results.json",
     )
+    p_prehoc.add_argument("--db", default=argparse.SUPPRESS,
+                          help="SQLite DB path (same as global --db)")
     p_prehoc.add_argument("--designs", default=str(REPO_ROOT / "prehoc" / "designs.json"),
                           help="designs.json path")
     p_prehoc.add_argument("--sim", default=str(REPO_ROOT / "prehoc" / "sim_results.json"),
@@ -2233,10 +2275,12 @@ def build_parser():
     p_prehoc.add_argument("--source-note", default=None,
                           help="optional provenance note appended to artifact notes")
 
-    sub.add_parser(
+    p_seed = sub.add_parser(
         "seed",
         help="seed curated machines/models/recipes/baselines/facts from repo files",
     )
+    p_seed.add_argument("--db", default=argparse.SUPPRESS,
+                        help="SQLite DB path (same as global --db)")
     return parser
 
 

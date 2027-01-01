@@ -25,13 +25,14 @@ PRAGMA foreign_keys = ON;
 -- Hardware
 -- ---------------------------------------------------------------------------
 
--- One row per machine host alias. Recon hardware facts live here; observed
+-- One row per machine host alias. Hardware facts live here; observed
 -- per-run arch detections live in arch_measurements (so a new run never
--- overwrites the curated recon facts). role_alias maps the harness --role
--- value ("rig-a" = llm2-srv i7-3930K, "rig-b" = vps-srv Xeon E5-2696 v2,
--- "dev" = local developer machine, NOT a rig).
+-- overwrites the curated facts). role_alias maps the harness --role value
+-- ("rig-a"/"rig-b" = hardware-sample rigs, "dev" = non-rig verification
+-- machine). host_alias is user-specific; seed uses the role label itself
+-- (rig-a / rig-b / dev) so no real host name is hardcoded.
 CREATE TABLE IF NOT EXISTS machines (
-    host_alias TEXT PRIMARY KEY,       -- e.g. 'llm2-srv', 'vps-srv', 'dev'
+    host_alias TEXT PRIMARY KEY,       -- e.g. 'rig-a', 'rig-b', 'dev'
     role_alias TEXT UNIQUE,            -- 'rig-a' | 'rig-b' | 'dev'
     display_name TEXT,
     cpu_model TEXT,
@@ -469,7 +470,7 @@ CREATE TABLE IF NOT EXISTS sim_meta (
 
 -- Per-shortlisted-design metadata from sim_results.json["designs"][i]["design"].
 CREATE TABLE IF NOT EXISTS sim_designs (
-    design_id TEXT PRIMARY KEY,
+    design_id TEXT PRIMARY KEY REFERENCES bundle_designs(design_id) ON DELETE CASCADE,
     source_path TEXT,
     construction TEXT,
     k INTEGER,
@@ -486,7 +487,7 @@ CREATE TABLE IF NOT EXISTS sim_designs (
 -- means/maxes for querying plus the complete raw stat dict in stats_json.
 CREATE TABLE IF NOT EXISTS sim_cells (
     cell_id INTEGER PRIMARY KEY,
-    design_id TEXT NOT NULL,
+    design_id TEXT NOT NULL REFERENCES bundle_designs(design_id) ON DELETE CASCADE,
     prior TEXT NOT NULL,
     n INTEGER NOT NULL,
     policy TEXT NOT NULL,
@@ -515,7 +516,7 @@ CREATE TABLE IF NOT EXISTS sim_cells (
 -- Per-(design, prior, n) rows-per-expert distribution + theoretical maxima.
 CREATE TABLE IF NOT EXISTS sim_rows_per_expert (
     row_id INTEGER PRIMARY KEY,
-    design_id TEXT NOT NULL,
+    design_id TEXT NOT NULL REFERENCES bundle_designs(design_id) ON DELETE CASCADE,
     prior TEXT NOT NULL,
     n INTEGER NOT NULL,
     trials INTEGER,
@@ -537,7 +538,7 @@ CREATE TABLE IF NOT EXISTS sim_rows_per_expert (
 -- Per-(design, n) analytic worst-case bounds.
 CREATE TABLE IF NOT EXISTS sim_worst_case (
     worst_id INTEGER PRIMARY KEY,
-    design_id TEXT NOT NULL,
+    design_id TEXT NOT NULL REFERENCES bundle_designs(design_id) ON DELETE CASCADE,
     n INTEGER NOT NULL,
     flat_working_set_bytes_max INTEGER,
     bundle_bundles_touched_max INTEGER,
@@ -554,7 +555,7 @@ CREATE TABLE IF NOT EXISTS sim_worst_case (
 -- uncovered. Mirrors the aggregate table in reports/phase0-sim.md.
 CREATE TABLE IF NOT EXISTS sim_summary (
     summary_id INTEGER PRIMARY KEY,
-    design_id TEXT NOT NULL,
+    design_id TEXT NOT NULL REFERENCES bundle_designs(design_id) ON DELETE CASCADE,
     policy TEXT NOT NULL,
     cell_count INTEGER,
     bundles_mean REAL,

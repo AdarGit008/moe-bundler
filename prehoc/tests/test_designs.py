@@ -15,9 +15,9 @@ class TestConstants(unittest.TestCase):
         # gate_up 1024x2048 + down 2048x512
         self.assertEqual(C.EXPERT_PARAMS, 3_145_728)
         self.assertEqual(C.EXPERT_PARAMS, 2 * C.INTERMEDIATE * C.HIDDEN + C.HIDDEN * C.INTERMEDIATE)
-        # default scalar estimate; explicit default in brief
-        self.assertEqual(C.DEFAULT_EXPERT_BYTES, 1_204_480)
-        self.assertEqual(C.EXPERT_BYTES_IS_ESTIMATE, True)
+        # measured from Q4_K_S GGUF tensor metadata (mean over the 40 main MoE layers)
+        self.assertEqual(C.DEFAULT_EXPERT_BYTES, 1_654_784)
+        self.assertEqual(C.EXPERT_BYTES_IS_ESTIMATE, False)
 
 
 class TestConstructions(unittest.TestCase):
@@ -138,7 +138,7 @@ class TestAnalyzer(unittest.TestCase):
 
     def test_analyze_ram_and_packaging(self):
         blocks = D.construct_blocks("cyclic", K=32, B=16, seed=0)
-        eb = 1_204_480
+        eb = 1_654_784
         a = D.analyze_blocks(blocks, K=32, B=16, m=8, construction="cyclic",
                              expert_bytes=eb)
         self.assertAlmostEqual(a["ram"]["duplication_factor"], 2.0)

@@ -90,8 +90,8 @@ def render_designs_report(art):
                  f"hidden={C.HIDDEN}, intermediate={C.INTERMEDIATE}.")
     lines.append(f"- Expert params = {C.EXPERT_PARAMS:,} "
                  f"(gate_up 1024x2048 + down 2048x512).")
-    lines.append(f"- `expert_bytes` = {eb:,} B/expert — **ESTIMATE** "
-                 "(IQ3_XXS ~3.0625 bpw until GGUF tensor metadata confirms exact byte size). "
+    lines.append(f"- `expert_bytes` = {eb:,} B/expert — **measured** (locked V1 quant Q4_K_S; "
+                 f"{C.EXPERT_BYTES_NOTE}). "
                  f"A full un-duplicated routed-expert set costs {base_gib:.2f} GiB "
                  f"({C.TOTAL_BASE_EXPERT_BYTES:,} B).")
     lines.append("")
@@ -226,8 +226,8 @@ def render_designs_report(art):
          "balance", "lambda2 max", "lambda2 mean(cov)", "lambda3 max",
          "RAM GiB", "bundles@m8", "best construction"], rows))
     lines.append("")
-    lines.append("RAM GiB is `40*B*K*expert_bytes` with the default estimate "
-                 f"({eb:,} B/expert); it scales linearly with `expert_bytes`. "
+    lines.append(f"RAM GiB is `40*B*K*expert_bytes` with the default measured value "
+                 f"({eb:,} B/expert, Q4_K_S); it scales linearly with `expert_bytes`. "
                  "Rows marked `no` (r<1) leave experts uncovered and require flat fallback, "
                  "so they are excluded from the Pareto frontier and shortlist.")
     lines.append("")
@@ -281,8 +281,8 @@ def render_designs_report(art):
     lines.append("`m` changes only bundle packaging: total RAM and all coverage/overlap "
                  "metrics are independent of m. Larger m means fewer, larger bundles and a "
                  "coarser RAM-budget knob; smaller m means more bundles and finer granularity. "
-                 "m=8 is a balanced default (20-80 bundles for the shortlist, ~300-620 MiB per "
-                 "bundle at the default estimate); m=40 puts a whole 40-layer bundle behind one "
+                 "m=8 is a balanced default (20-160 bundles for the shortlist, ~200-810 MiB per "
+                 "bundle at the default measured `expert_bytes`); m=40 puts a whole 40-layer bundle behind one "
                  "knob unit (coarsest); m=1 needs 40x as many bundle handles.")
     lines.append("")
 
@@ -314,8 +314,8 @@ def render_designs_report(art):
     lines.append("")
     lines.append("## Limitations")
     lines.append("")
-    lines.append("- `expert_bytes` is an IQ3_XXS estimate until GGUF metadata confirms it; "
-                 "RAM numbers scale linearly with it.")
+    lines.append("- `expert_bytes` is measured from Q4_K_S GGUF tensor metadata (mean over "
+                 "the 40 main MoE layers); RAM numbers scale linearly with it.")
     lines.append("- Only routed-expert bytes are counted; shared expert, attention, PLE, KV "
                  "cache, MTP and runtime overhead are excluded.")
     lines.append("- Combinatorial metrics ignore hardware layout, kernel batching and any "
@@ -373,7 +373,7 @@ def render_sim_report(art):
                  f"exact top-{C.TOP_K} routed expert set.")
     lines.append(f"- `{trials}` independent trials per `(prior, n)` cell, common random "
                  f"numbers across designs/policies (base seed {seed}); "
-                 f"`expert_bytes` = {eb:,} B (IQ3_XXS estimate).")
+                 f"`expert_bytes` = {eb:,} B (measured from Q4_K_S GGUF tensor metadata).")
     lines.append("- One layer is simulated per trial; the analyzer places the same block "
                  "family (permuted) on every layer, so per-layer results are representative "
                  "of all 40 layers. Cross-layer bundle switches are not simulated (layers are "
@@ -765,7 +765,7 @@ def render_sim_report(art):
     lines.append("- Router weights are synthetic and only affect `greedy_weight` ordering.")
     lines.append("- Cross-layer effects (same bundle kept hot across consecutive layers when "
                  "m>1) are not simulated; the chooser is modelled per layer.")
-    lines.append("- `expert_bytes` is an IQ3_XXS estimate until GGUF metadata confirms it.")
+    lines.append("- `expert_bytes` is measured from Q4_K_S GGUF tensor metadata.")
     lines.append("")
     return "\n".join(lines) + "\n"
 
